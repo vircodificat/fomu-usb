@@ -129,7 +129,7 @@ pub mod EchoServer {
     //> The rx pipe's payload, unpacked for the EchoFifo push.
     wire rx_strobe : Bit {
         it := match usb_rx.data {
-            with @Valid(dontcare) => true
+            with @Valid(?) => true
             with @Invalid()       => false
         }
     }

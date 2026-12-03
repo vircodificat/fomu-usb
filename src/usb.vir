@@ -4,17 +4,17 @@ import ice40
 import phy
 
 //> The USB pad-facing link between UsbController and UsbPads: the
-//> core's D+/D- drive levels and tristate control (cosi; the client
-//> is the core) and the pad samples back (soci; the server is the
+//> core's D+/D- drive levels and tristate control (outgoing; the client
+//> is the core) and the pad samples back (incoming; the server is the
 //> pads).  Electrical bidirectionality stays inside UsbPads' SB_IO
 //> cells; every channel here is unidirectional.
 pub socket UsbTxRx {
-    cosi dp_tx : Bit
-    cosi dn_tx : Bit
-    cosi output_enable : Bit
+    outgoing dp_tx : Bit
+    outgoing dn_tx : Bit
+    outgoing output_enable : Bit
 
-    soci dp_rx : Bit
-    soci dn_rx : Bit
+    incoming dp_rx : Bit
+    incoming dn_rx : Bit
 }
 //> The USB core in Virdant: everything between the byte stream and the
 //> USB pads.  This file holds the pad interface (UsbPads), the power-on
@@ -61,7 +61,7 @@ pub ext mod UsbPads {
     //> ditto.
     outgoing usb_dn : Bit
     //> The core-facing side: the drive levels / tristate control come
-    //> in on the cosi channels, the pad samples go back on the soci
+    //> in on the outgoing channels, the pad samples go back on the incoming
     //> channels (see the usb::UsbTxRx socket banner).
     server socket usb of UsbTxRx
 }
@@ -1596,7 +1596,7 @@ mod UsbTokenRouter {
     }
     wire ep0_dt_gate : Bit {
         it := match dt {
-            with @Valid(dontcare) => ep0_data_take
+            with @Valid(?) => ep0_data_take
             with @Invalid() => false
         }
     }
@@ -1615,7 +1615,7 @@ mod UsbTokenRouter {
     //> this stays unregistered).
     outgoing ser_dt_valid : Bit dependson dt, ep0_busy, ep0_stalling, ser_busy {
         it := match dt {
-            with @Valid(dontcare) => ser_busy && !ep0_data_take
+            with @Valid(?) => ser_busy && !ep0_data_take
             with @Invalid() => false
         }
     }
@@ -1758,7 +1758,7 @@ mod UsbSnapshotLoader {
     //> The arm record's @Valid tag (the strobe).
     wire tx_arm_valid : Bit {
         it := match tx_arm {
-            with @Valid(dontcare) => true
+            with @Valid(?) => true
             with @Invalid()       => false
         }
     }
@@ -1934,7 +1934,7 @@ mod UsbByteStream {
     //> strobe).
     wire tx_push : Bit {
         it := match tx.data {
-            with @Valid(dontcare) => true
+            with @Valid(?) => true
             with @Invalid()       => false
         }
     }

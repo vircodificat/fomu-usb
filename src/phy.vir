@@ -611,7 +611,7 @@ mod TxPhy {
     //> gate below).
     wire tx_arm_valid : Bit {
         it := match tx_arm {
-            with @Valid(dontcare) => true
+            with @Valid(?) => true
             with @Invalid()       => false
         }
     }
