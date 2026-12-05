@@ -463,8 +463,8 @@ mod NrziDecoder {
 
 //> Bit destuffer: undoes USB bit stuffing.  A pure stream
 //> transformer -- a Valid-strobed NRZI bit stream in, the same stream
-//> with the stuffed 0s removed out.  The 6th consecutive decoded 1
-//> arms the drop; the next (stuffed 0) bit is consumed silently (no
+//> with the stuffed 0s removed out.  After the 6th consecutive
+//> decoded 1, the next (stuffed 0) bit is consumed silently (no
 //> out for it) and a 1 in that slot is a stuffing violation
 //> (violation, latched into the parent's sticky `error`).
 //>
@@ -484,9 +484,9 @@ mod BitDestuffer {
     //> Decoded NRZI bit stream (usb::NrziDecoder), one @Valid payload
     //> per sampled bit.
     incoming inp : Valid[Bit]
-    //> Packet boundary: clear the consecutive-ones run and the drop
-    //> arm.  Pulse at SOP (same role as BitStuffer's transmit-side
-    //> `clear`).
+    //> Packet boundary: clear the consecutive-ones run and
+    //> drop_state.  Pulse at SOP (same role as BitStuffer's
+    //> transmit-side `clear`).
     incoming clear : Bit
 
     //> Destuffed data bit stream: one @Valid payload per unstuffed
@@ -505,8 +505,8 @@ mod BitDestuffer {
             }
         }
     }
-    //> Stuffing violation: 6 consecutive ones armed the drop, and the
-    //> bit in that slot is a 1.  A 1-clock pulse, aligned with the
+    //> Stuffing violation: 6 consecutive ones have put drop_state
+    //> up, and the bit in that slot is a 1.  A 1-clock pulse, aligned with the
     //> offending input bit's would-be out slot (no out is emitted for
     //> it).  Sticky in the parent (`error` latches it until the next
     //> sop / reset).
@@ -522,15 +522,18 @@ mod BitDestuffer {
     }
 
     //> Consecutive-ones counter for bit destuffing: the 6th
-    //> consecutive decoded 1 arms drop_state, so the next (stuffed 0)
+    //> consecutive decoded 1 sets drop_state, so the next (stuffed 0)
     //> bit is dropped.  3 bits is enough headroom: the dropped bit
     //> resets the count to 0, so it stops at 6 and never wraps.
     reg stuff_count : Word[3] {
         initial it <= 0w3
     }
-    //> Armed after 6 consecutive ones: the next decoded bit is the
-    //> stuffed 0 and is dropped (no out); a 1 in that slot is a
-    //> stuffing violation (violation).
+    //> Set once six consecutive decoded 1s have been seen.  On the
+    //> next decoded bit -- which should be the sender's stuffed 0 --
+    //> this flag clears again and the bit is swallowed (nothing is
+    //> emitted on `out`).  If that next bit is a 1 instead, the
+    //> bit-stuffing rule is violated and the mod pulses `violation`
+    //> for one clock.
     reg drop_state : Bit {
         initial it <= false
     }
@@ -538,7 +541,7 @@ mod BitDestuffer {
     // The destuffer registers clear on reset or at the packet
     // boundary (clear), and update together on each input bit
     // (drop_state's two sub-cases keep their priority: a held drop
-    // clears before the arm check can set it again).
+    // clears before the run check can set it again).
     if {
         when reset {
             stuff_count <= 0w3
