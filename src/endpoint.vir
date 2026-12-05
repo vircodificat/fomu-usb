@@ -1,5 +1,4 @@
 import usb
-import phy
 
 //> The USB endpoint protocol mods, split out of src/usb.vir: Ep0 (the
 //> EP0 control endpoint: SETUP -> parse/setup/arm -> data stage ->
@@ -30,7 +29,7 @@ import phy
 //> DATA1; the status-stage data packet is a zero-length DATA1 packet:
 //> the device sends it in response to an IN token (control write /
 //> no data stage) and ACKs the host's DATA1 ZLP after an OUT token
-//> (control read).  Descriptor bytes are pulled by usb::TxPhy from
+//> (control read).  Descriptor bytes are pulled by usb::TxPacket from
 //> the core ROM via (resp_sel, resp_base + fetch.addr).
 enum type Ep0State {
     Idle    = 0w4
@@ -146,7 +145,7 @@ pub mod Ep0 {
         }
     }
     //> Response PID: ACK, DATA0, DATA1 or STALL.
-    outgoing reg resp_pid : phy::Pid {
+    outgoing reg resp_pid : usb::Pid {
         initial it <= #Data0
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => #Ack
@@ -699,7 +698,7 @@ mod Ep0SendEngine {
     }
 
     //> Current send offset into the descriptor (base + fetch.addr is
-    //> the ROM byte usb::TxPhy pulls).
+    //> the ROM byte usb::TxPacket pulls).
     outgoing reg base : Word[10] {
         initial it <= 0w10
         it <= if {
@@ -860,7 +859,7 @@ pub mod Serial {
         }
     }
     //> Response PID: DATA0 / DATA1 / ACK / NAK.
-    outgoing reg resp_pid : phy::Pid {
+    outgoing reg resp_pid : usb::Pid {
         initial it <= #Data0
         it <= if {
             when outdata.dt_acc => #Ack

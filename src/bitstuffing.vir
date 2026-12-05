@@ -1,0 +1,233 @@
+//! USB bit stuffing (USB 2.0 §7.1.9): the two mods that insert and
+//! remove the stuffed 0 after six consecutive 1s.  Both are pure
+//! stream transformers -- the parents own the packet FSM and the
+//! bit/sample phase.
+//!
+//! BitDestuffer (receive): phy::RxPhy hands it one @Valid payload
+//! per decoded NRZI bit; stuffed 0s are consumed silently and a 1
+//! in a stuffed slot is a stuffing violation (§7.1.9.1).
+//!
+//! BitStuffer (transmit): phy::TxPhy forwards the raw-bit stream
+//! plus the bit-time strobes; `stuff_next` says the NEXT bit time
+//! is a stuffed 0 -- the engine toggles the level at that edge and
+//! consumes no raw bit, so a stuffed 0 costs a bit time but no raw
+//! bit.
+
+//> Bit destuffer: undoes USB bit stuffing.  A pure stream
+//> transformer -- a Valid-strobed NRZI bit stream in, the same stream
+//> with the stuffed 0s removed out.  After the 6th consecutive
+//> decoded 1, the next (stuffed 0) bit is consumed silently (no
+//> out for it) and a 1 in that slot is a stuffing violation
+//> (violation, latched into the parent's sticky `error`).
+//>
+//> Everything is edge-synchronous and registered: the parent
+//> (usb::RxPhy) owns clock recovery and hands over one @Valid payload
+//> per sampled bit -- the Valid tag IS the sample point -- so this
+//> mod never sees a sample phase, a pre-edge value, or the packet
+//> FSM's state.  `clear` marks the packet boundary (pulse at SOP):
+//> stuffing runs restart at each packet's PID, and NRZI idle is
+//> itself a run of 1s, so the run counter must not carry across
+//> packets.
+//>
+//> (USB 2.0 §7.1.9: a 0 is inserted after every 6 consecutive ones;
+//> §7.1.9.1: 7 consecutive ones anywhere = bit stuffing error)
+pub mod BitDestuffer {
+    //> 48 MHz clock.
+    incoming clock : Clock
+    //> Synchronous reset.
+    incoming reset : Bit
+    //> Decoded NRZI bit stream (nrzi::NrziDecoder), one @Valid payload
+    //> per sampled bit.
+    incoming inp : Valid[Bit]
+    //> Packet boundary: clear the consecutive-ones run and
+    //> drop_state.  Pulse at SOP (same role as BitStuffer's
+    //> transmit-side `clear`).
+    incoming clear : Bit
+
+    //> Destuffed data bit stream: one @Valid payload per unstuffed
+    //> input bit.  Stuffed bits and violation bits are consumed
+    //> silently -- no @Valid for them.
+    outgoing reg out : Valid[Bit] {
+        initial it <= @Invalid()
+        it <= if {
+            when reset => @Invalid()
+            else => match inp {
+                with @Valid(data) if {
+                    when drop_state => @Invalid()
+                    else => @Valid(data)
+                }
+                with @Invalid() => @Invalid()
+            }
+        }
+    }
+    //> Stuffing violation: 6 consecutive ones have put drop_state
+    //> up, and the bit in that slot is a 1.  A 1-clock pulse, aligned with the
+    //> offending input bit's would-be out slot (no out is emitted for
+    //> it).  Sticky in the parent (`error` latches it until the next
+    //> sop / reset).
+    outgoing reg violation : Bit {
+        initial it <= false
+        it <= if {
+            when reset => false
+            else => match inp {
+                with @Valid(data) => drop_state && data
+                with @Invalid() => false
+            }
+        }
+    }
+
+    //> Consecutive-ones counter for bit destuffing: the 6th
+    //> consecutive decoded 1 sets drop_state, so the next (stuffed 0)
+    //> bit is dropped.  3 bits is enough headroom: the dropped bit
+    //> resets the count to 0, so it stops at 6 and never wraps.
+    reg stuff_count : Word[3] {
+        initial it <= 0w3
+    }
+    //> Set once six consecutive decoded 1s have been seen.  On the
+    //> next decoded bit -- which should be the sender's stuffed 0 --
+    //> this flag clears again and the bit is swallowed (nothing is
+    //> emitted on `out`).  If that next bit is a 1 instead, the
+    //> bit-stuffing rule is violated and the mod pulses `violation`
+    //> for one clock.
+    reg drop_state : Bit {
+        initial it <= false
+    }
+
+    // The destuffer registers clear on reset or at the packet
+    // boundary (clear), and update together on each input bit
+    // (drop_state's two sub-cases keep their priority: a held drop
+    // clears before the run check can set it again).
+    if {
+        when reset {
+            stuff_count <= 0w3
+            drop_state  <= false
+        }
+        when clear {
+            stuff_count <= 0w3
+            drop_state  <= false
+        }
+        else match inp {
+            with @Valid(data) if {
+                when drop_state {
+                    stuff_count <= 0w3
+                    drop_state  <= false
+                }
+                else if {
+                    when data if {
+                        when stuff_count == 5w3 {
+                            stuff_count <= 0w3
+                            drop_state  <= true
+                        }
+                        else {
+                            stuff_count <= stuff_count + 1w3
+                        }
+                    }
+                    else {
+                        stuff_count <= 0w3
+                    }
+                }
+            }
+        }
+    }
+}
+//> BitStuffer -- transmit-side bit stuffing: inserts the stuffed 0
+//> after six consecutive transmitted 1s (USB 2.0 §7.1.9).  The
+//> mirror of BitDestuffer above, which undoes the same insert on
+//> the receive side.
+//>
+//> The parent (TxPhy) owns the FSM and the bit-time phase; it
+//> forwards the raw-bit stream (TxPacket's raw_bit) plus the
+//> bit-time strobes.  Every input is evaluated against the
+//> registered engine state and the output adds no pipeline stage:
+//>
+//>   - `clear`   -- the packet-start edge (guard->data): the run
+//>                  counter and the flag reset;
+//>   - `tick`    -- a bit-time boundary inside Data: the flag
+//>                  updates.
+//>
+//> Output: `stuff_next` -- the NEXT bit time is a stuffed 0 (the
+//> engine toggles the level at its edge and consumes no raw bit;
+//> TxPacket holds its stream, so the stuffed 0 costs a bit time
+//> but no raw bit).  The @Valid tag on `raw_bit` gates the run
+//> counting, so nothing after the packet's last raw bit can arm a
+//> stuffed 0 -- except a run completed BY that last raw bit, whose
+//> stuffed 0 still goes out before the EOP.
+//>
+//> Stuffing counts every raw bit from the packet's first consume
+//> on, so the sync pattern's trailing 1 starts the first run --
+//> matching the receive side (BitDestuffer counts the decoded sync
+//> bits the same way).  The run cannot reach the arming threshold
+//> inside the PID anyway: the PID byte's complement nibble always
+//> contains a 0 (no PID type nibble is 0000), so the run state
+//> entering the payload is the same as under the old first-PID-bit
+//> restart.
+//>
+//> (USB 2.0 §7.1.9: stuffing is enabled beginning with the SYNC
+//> pattern -- the data 1 that ends SYNC counts as the first one in
+//> a run; §7.1.9.1: FS uses bit stuffing throughout without
+//> exception)
+pub mod BitStuffer {
+    //> 48 MHz clock.
+    incoming clock : Clock
+    //> Synchronous reset (core reset from UsbController).
+    incoming reset : Bit
+    //> 1-clock strobe: packet-start edge; clear the stuffing state.
+    incoming clear : Bit
+    //> 1-clock strobe: bit-time boundary inside Data.
+    incoming tick : Bit
+    //> The raw-bit stream (TxPacket's raw_bit): the @Valid tag gates
+    //> the run counting -- @Invalid (after the packet's last raw
+    //> bit) counts nothing.
+    incoming raw_bit : Valid[Bit]
+
+    //> The NEXT bit time is a stuffed 0 (armed when the 6th
+    //> consecutive one is consumed).  Consumed at the next bit-time
+    //> edge: that edge toggles the level (the stuffed 0's
+    //> transition), consumes no raw bit, and re-arms the run
+    //> counter.
+    outgoing reg stuff_next : Bit {
+        initial it <= false
+        it <= if {
+            when reset => false
+            when clear => false
+            when tick && it => false
+            when tick && raw_live && raw_one && (ones_count == 5w3) => true
+            else => it
+        }
+    }
+
+    //> The raw-bit stream unpacked for the run logic: the tag gates
+    //> every arm below, so @Invalid (past the packet's last raw
+    //> bit) neither counts nor clears.
+    wire raw_live : Bit {
+        it := match raw_bit {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+    wire raw_one  : Bit {
+        it := match raw_bit {
+            with @Valid(data) => data
+            with @Invalid()   => false
+        }
+    }
+
+    //> Consecutive raw-1s run counter (stuffing).  Started fresh at
+    //> the packet's first consume (clear); the 6th one arms
+    //> stuff_next and resets the count; a 0 clears it.  A
+    //> stuffed-bit tick re-arms it (so the stuffed 0 does not count
+    //> as a run bit).  3 bits is enough headroom: the count stops
+    //> at 6 and never wraps.
+    reg ones_count : Word[3] {
+        initial it <= 0w3
+        it <= if {
+            when reset => 0w3
+            when clear => 0w3
+            when tick && stuff_next => 0w3
+            when tick && raw_live && raw_one && (it == 5w3) => 0w3
+            when tick && raw_live && raw_one => it + 1w3
+            when tick && raw_live => 0w3
+            else => it
+        }
+    }
+}

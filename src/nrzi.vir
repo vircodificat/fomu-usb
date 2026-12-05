@@ -1,0 +1,131 @@
+//! The USB NRZI line coder (USB 2.0 §7.1.8): the two mods that
+//! translate between the D+/D- level domain and the data-bit
+//! domain.  A 1 is "level unchanged since the last decision edge",
+//! a 0 is "level changed" -- in both directions.
+//!
+//! NrziDecoder (receive): pure decode of synchronized D+/D- samples
+//! against the registered previous-sample reference; the parent
+//! (phy::RxPhy) owns the pad synchronizers and the clock recovery
+//! that generates the sample strobe.
+//!
+//! NrziEncoder (transmit): holds the drive level (0 = J, 1 = K)
+//! and toggles it on 0s at the parent's bit-time decision edges;
+//! the parent (phy::TxPhy) owns the bit-time FSM, the stuffing and
+//! the EOP/SE0 sequencing, and decodes the pad drive levels from
+//! `level`.
+
+//> NRZI decoder: recovers the data bit from the synchronized D+/D-
+//> levels.  NRZI encodes a 1 as "line level unchanged since the last
+//> sample" and a 0 as "level changed", so the decoder keeps the
+//> previous sample's levels (lev_d / lev_n) and compares.
+//>
+//> (USB 2.0 §7.1.8: NRZI -- a 1 is no level change, a 0 is a
+//> transition)
+//>
+//> The parent (usb::RxPhy) owns the pad synchronizers and the clock
+//> recovery that generates the `sample` strobe; this mod is pure
+//> decode.
+pub mod NrziDecoder {
+    //> 48 MHz clock.
+    incoming clock : Clock
+    incoming reset : Bit
+    //> 1-clock strobe at the mid-bit sample point.
+    //> The decoder loads its level history
+    //> and captures the decoded bit (out) on this edge.
+    incoming sample : Bit
+
+    //> Synchronized D+ sample
+    incoming dp : Bit
+    //> Synchronized D- sample
+    incoming dn : Bit
+
+    //> The sampled NRZI decode as a Valid[Bit] stream: one @Valid
+    //> payload per `sample` strobe, captured on the sample edge
+    //> together with the level history (the decode is only correct at
+    //> sample instants -- between samples the line may be
+    //> mid-transition and this is noise).  The whole stream is
+    //> registered: consumers (the BitDestuffer) see plain
+    //> edge-synchronous bits, no pre-edge values.
+    outgoing reg out : Valid[Bit] {
+        initial it <= @Invalid()
+        it <= if {
+            when reset  => @Invalid()
+            when sample => @Valid(decode)
+            else        => @Invalid()
+        }
+    }
+
+    //> Previous bit sample on D+ (NRZI decode reference).  Reset/idle
+    //> value = J (D+ high).
+    reg level_d : Bit {
+        initial it <= true
+    }
+    //> Previous bit sample on D- (NRZI decode reference).  Reset/idle
+    //> value = J (D- low).
+    reg level_n : Bit {
+        initial it <= false
+    }
+
+    // The NRZI decode of the line levels: current synchronized
+    // levels against the registered previous-sample reference.
+    wire decode : Bit {
+        it := (dp == level_d) && (dn == level_n)
+    }
+
+    if {
+        when reset {
+            level_d <= true
+            level_n <= false
+        }
+        when sample {
+            level_d <= dp
+            level_n <= dn
+        }
+    }
+}
+
+//> NRZI encoder: the transmit-side mirror of NrziDecoder.  Where the
+//> decoder recovers the data bit from a level change/no-change, the
+//> encoder applies the same transform in the transmit direction
+//> (USB 2.0 §7.1.8: a 1 is no level change, a 0 is a transition).
+//>
+//> The parent (usb::TxPhy) owns the bit-time FSM, the stuffing and
+//> the EOP sequencing: at each bit-time decision edge it presents
+//> the raw bit to encode on `encode_bit` (the stuffed 0 is muxed in
+//> by the parent, so from this mod's point of view stuffing does
+//> not exist) and pulses `tick`; `to_j` forces the idle level for
+//> the EOP's SE0 -> J sequencing -- bus-state command, not NRZI.
+//>
+//> Level convention matches the pads: 0 = J (D+ high), 1 = K (D+
+//> low).  The level is held between ticks (Idle/Guard) and reset to
+//> J.  As in NrziDecoder, the decision edges are the only times the
+//> level is meaningful to touch: the parent decodes the pad levels
+//> from `level` combinationally, and the transition for a 0 encoded
+//> at bit time T's end edge appears at bit time T+1's start.
+pub mod NrziEncoder {
+    //> 48 MHz clock.
+    incoming clock : Clock
+    //> Synchronous reset (core reset from UsbController).
+    incoming reset : Bit
+    //> 1-clock strobe: the bit-time decision edge.  `encode_bit` is
+    //> consumed here -- a 1 holds the level, a 0 toggles it.
+    incoming tick : Bit
+    //> The raw bit to encode at this edge (0 => toggle, 1 => hold).
+    incoming encode_bit : Bit
+    //> Force the level to J (the EOP's SE0 -> J exit).  Wins over
+    //> `tick`; the two never coincide (Eop0 vs Data).
+    incoming to_j : Bit
+
+    //> The encoded drive level: 0 = J, 1 = K.  The parent decodes the
+    //> pad drive levels from this -- the electrical half (dp/dn/output
+    //> enable, SE0 forcing) lives there.
+    outgoing reg level : Bit {
+        initial it <= false
+        it <= if {
+            when reset => false
+            when to_j  => false
+            when tick  => mux(encode_bit, it, !it)
+            else       => it
+        }
+    }
+}

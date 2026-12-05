@@ -28,12 +28,14 @@ SHELL := /bin/bash
 # any compile or iverilog rejects the duplicate module.
 PADS_SV  := ext/usb_pads.sv
 EXT_SRVS := $(PADS_SV)
-# crc.sv / endpoint.sv / phy.sv come from src/crc.vir / src/endpoint.vir /
-# src/phy.vir (see also the import lines at the top of src/usb.vir).
+# crc.sv / endpoint.sv / phy.sv / nrzi.sv / bitstuffing.sv come from
+# src/crc.vir / src/endpoint.vir / src/phy.vir / src/nrzi.vir /
+# src/bitstuffing.vir (see also the import lines at the top of
+# src/usb.vir and src/phy.vir).
 # Core = everything a TB that doesn't drive the echo path can elaborate
 # without build/echo.sv; USB_BUILD adds echo/uart on top for the serial
 # TB and synth.
-USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/usb.sv build/phy.sv
+USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/usb.sv build/phy.sv build/nrzi.sv build/bitstuffing.sv
 USB_BUILD := $(USB_BUILD_CORE) build/echo.sv build/uart.sv
 
 # Testbench sources.  tb/usb_host_bfm.v is an include file (tasks/macros

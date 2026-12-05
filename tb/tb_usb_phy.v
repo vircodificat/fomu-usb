@@ -25,19 +25,18 @@ module tb_usb_phy;
     // ------------------------------------------------------------------
     // core RX chain
     // ------------------------------------------------------------------
-    // RxPhy's `out` is a Valid[Bit] stream packed as [2:0]: tag[1:0]
-    // (@Valid = 2'b10), payload bit[2] -- same packing as the tk/dt
-    // records below.
-    wire [2:0] rx_out;
-    wire rx_bit  = rx_out[2];
-    wire rx_bitv = (rx_out[1:0] == 2'b10);    // @Valid tag
-    wire rx_sop, rx_eop, rx_act, rx_perr, rx_breset;
+    // RxPhy's `rx.event` is the packet event stream, Valid[phy::RxEvent],
+    // packed as [5:0]: @Valid tag[1:0] (= 2'b10, same as the tk/dt
+    // records), then the RxEvent payload [5:2] -- a 3-bit one-hot arm
+    // tag (#Bit = 3'b001 / #Sop = 3'b010 / #Eop = 3'b100) with the
+    // data bit above it ([5]).
+    wire [5:0] rx_out;
+    wire rx_perr, rx_breset;
     \phy::RxPhy rxphy(
         .clock(clk), .reset(rst),
         .dp(usb_dp), .dn(usb_dn),
-        .out(rx_out),
-        .sop(rx_sop), .eop(rx_eop), .active(rx_act),
-        .error(rx_perr), .bus_reset(rx_breset));
+        .\rx.event (rx_out), .\rx.error (rx_perr),
+        .bus_reset(rx_breset));
 
     wire [28:0] tk;           // pulsed Valid[TokenRec] (packed)
     wire tk_valid   = (tk[1:0] == 2'b10);     // @Valid tag
@@ -62,8 +61,7 @@ module tb_usb_phy;
     reg  [5:0]  dt_rd_addr = 6'd0;
     \usb::RxPacket rxpkt(
         .clock(clk), .reset(rst), .bus_reset(rx_breset),
-        .inp(rx_out),
-        .sop(rx_sop), .eop(rx_eop), .pkt_err(rx_perr),
+        .\rx.event (rx_out), .\rx.error (rx_perr),
         .tk(tk),
         .dt(dt),
         .dt_head(dt_head), .dt_rd_data(dt_rd_data),
@@ -83,14 +81,26 @@ module tb_usb_phy;
     // The start record travels as pulsed Valid[TxRec], packed like the
     // tk/dt records above: tag[1:0] (@Valid = 2'b10), pid[5:2],
     // len[12:6].  @Valid is a 1-clock pulse (same contract as tk/dt):
-    // held high, the PHY would re-arm a packet every time its FSM
-    // returns to Idle.
+    // held high, the packer would re-arm a packet every time the
+    // engine's FSM returns to Idle.
     wire [12:0] tx_rec = tx_start ? {tx_len, tx_pid, 2'b10} : 13'd1;
-    \phy::TxPhy txphy(
+    // The TX chain split, wired exactly as usb::UsbUart wires it:
+    // TxPacket (packet record + payload fetch -> raw bit stream) above
+    // TxPhy (raw bit stream -> pad drive).  raw_bit is a Valid[Bit]
+    // stream packed as [2:0]: tag[1:0] (@Valid = 2'b10), bit[2].
+    wire        pack_start, pack_ready, tx_consume;
+    wire [2:0]  pack_raw_bit;
+    \usb::TxPacket packer(
         .clock(clk), .reset(rst),
         .tx_start(tx_rec),
-        .\fetch.addr (fetch_addr), .\fetch.data (tx_byte),
-        .tx_done(tx_done),
+        .\tx.ready (pack_ready), .\tx.consume (tx_consume),
+        .\tx.start (pack_start), .\tx.raw_bit (pack_raw_bit),
+        .\fetch.addr (fetch_addr), .\fetch.data (tx_byte));
+    \phy::TxPhy txphy(
+        .clock(clk), .reset(rst),
+        .\tx.start (pack_start), .\tx.raw_bit (pack_raw_bit),
+        .\tx.ready (pack_ready), .\tx.consume (tx_consume),
+        .\tx.done (tx_done),
         .dp(dut_dp), .dn(dut_dn), .output_enable(dut_oe));
     assign usb_dp = dut_oe ? dut_dp : 1'bz;
     assign usb_dn = dut_oe ? dut_dn : 1'bz;
