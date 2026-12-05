@@ -64,7 +64,7 @@ pub mod UartSender {
     incoming clock      : Clock
     incoming data       : Word[8]
     incoming data_valid : Bit
-    wire sender_idle : Bit {
+    wire sender_idle    : Bit {
         it := state == #Idle
     }
     outgoing ready      : Bit {
@@ -117,7 +117,7 @@ pub mod UartSender {
     if {
         when data_valid && sender_idle match state {
             with #Idle {
-                state <= #Start
+                state   <= #Start
             }
         }
         when bit_time_done match state {
@@ -129,20 +129,20 @@ pub mod UartSender {
                 bit_idx <= bit_idx + 1w3
                 if {
                     when bit_idx == 7w3 {
-                        state <= #Stop
+                        state   <= #Stop
                     }
                 }
             }
             with #Stop {
-                state <= #Idle
+                state   <= #Idle
             }
         }
     }
 }
 
 pub mod UartReceiver {
-    incoming clock      : Clock
-    incoming uart_rx    : Bit
+    incoming clock   : Clock
+    incoming uart_rx : Bit
     // At the end of each 417-cycle Data phase (each bit's center)
     // uart_rx is shifted in at the MSB side: word() places its first
     // argument in the MSBs, so the first bit on the wire (the LSB,

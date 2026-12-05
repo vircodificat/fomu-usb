@@ -25,11 +25,17 @@ module tb_usb_phy;
     // ------------------------------------------------------------------
     // core RX chain
     // ------------------------------------------------------------------
-    wire rx_bit, rx_bitv, rx_sop, rx_eop, rx_act, rx_perr, rx_breset;
+    // RxPhy's `out` is a Valid[Bit] stream packed as [2:0]: tag[1:0]
+    // (@Valid = 2'b10), payload bit[2] -- same packing as the tk/dt
+    // records below.
+    wire [2:0] rx_out;
+    wire rx_bit  = rx_out[2];
+    wire rx_bitv = (rx_out[1:0] == 2'b10);    // @Valid tag
+    wire rx_sop, rx_eop, rx_act, rx_perr, rx_breset;
     \phy::RxPhy rxphy(
         .clock(clk), .reset(rst),
         .dp(usb_dp), .dn(usb_dn),
-        .bit_o(rx_bit), .bit_valid(rx_bitv),
+        .out(rx_out),
         .sop(rx_sop), .eop(rx_eop), .active(rx_act),
         .error(rx_perr), .bus_reset(rx_breset));
 
@@ -56,7 +62,7 @@ module tb_usb_phy;
     reg  [5:0]  dt_rd_addr = 6'd0;
     \usb::RxPacket rxpkt(
         .clock(clk), .reset(rst), .bus_reset(rx_breset),
-        .bit_i(rx_bit), .bit_valid(rx_bitv),
+        .inp(rx_out),
         .sop(rx_sop), .eop(rx_eop), .pkt_err(rx_perr),
         .tk(tk),
         .dt(dt),
@@ -71,20 +77,20 @@ module tb_usb_phy;
     reg [3:0] tx_pid = 4'h0;
     reg [6:0] tx_len = 7'd0;
     reg [7:0] tx_bytes [0:63];
-    wire [6:0] tx_addr;
-    wire [7:0] tx_byte = tx_bytes[tx_addr];
-    wire tx_busy, tx_done, dut_dp, dut_dn, dut_oe;
-    // The arm record travels as pulsed Valid[TxRec], packed like the
+    wire [6:0] fetch_addr;
+    wire [7:0] tx_byte = tx_bytes[fetch_addr];
+    wire tx_done, dut_dp, dut_dn, dut_oe;
+    // The start record travels as pulsed Valid[TxRec], packed like the
     // tk/dt records above: tag[1:0] (@Valid = 2'b10), pid[5:2],
     // len[12:6].  @Valid is a 1-clock pulse (same contract as tk/dt):
     // held high, the PHY would re-arm a packet every time its FSM
     // returns to Idle.
-    wire [12:0] tx_arm = tx_start ? {tx_len, tx_pid, 2'b10} : 13'd1;
+    wire [12:0] tx_rec = tx_start ? {tx_len, tx_pid, 2'b10} : 13'd1;
     \phy::TxPhy txphy(
         .clock(clk), .reset(rst),
-        .tx_arm(tx_arm),
-        .tx_byte(tx_byte), .tx_addr(tx_addr),
-        .tx_busy(tx_busy), .tx_done(tx_done),
+        .tx_start(tx_rec),
+        .\fetch.addr (fetch_addr), .\fetch.data (tx_byte),
+        .tx_done(tx_done),
         .dp(dut_dp), .dn(dut_dn), .output_enable(dut_oe));
     assign usb_dp = dut_oe ? dut_dp : 1'bz;
     assign usb_dn = dut_oe ? dut_dn : 1'bz;

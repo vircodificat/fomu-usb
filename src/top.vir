@@ -40,7 +40,7 @@ pub mod Top for ice40::Fomu {
     // out) -- the only bidirectional nets in the design live inside
     // the UsbPads ext mod below.
     mod usb_controller of usb::UsbController {
-        it.clock := clock
+        it.clock    := clock
         it.por_done := por.done
 
         // The LEDs to indicate the USB activity

@@ -49,17 +49,17 @@ mod EchoFifo {
     //>   the bytes in flight in the USB core's pop pipeline (rx_pop_d
     //>   -> rx_valid_r -> rx_valid (outgoing reg) in src/usb.vir) after the
     //>   throttle takes effect.
-    incoming clock      : Clock
-    incoming push_data  : Word[8]
-    incoming push_valid : Bit
-    incoming pop_en     : Bit
+    incoming clock        : Clock
+    incoming push_data    : Word[8]
+    incoming push_valid   : Bit
+    incoming pop_en       : Bit
     outgoing reg pop_data : Word[8] {
         it <= mem[dyn rd_ptr]
     }
-    outgoing count : Word[5] {
+    outgoing count        : Word[5] {
         it := cnt
     }
-    outgoing room : Bit {
+    outgoing room         : Bit {
         it := cnt < 12w5
     }
 
@@ -133,7 +133,7 @@ pub mod EchoServer {
             with @Invalid()       => false
         }
     }
-    wire rx_byte : Word[8] {
+    wire rx_byte   : Word[8] {
         it := match usb_rx.data {
             with @Valid(b)  => b
             with @Invalid() => 0w8
