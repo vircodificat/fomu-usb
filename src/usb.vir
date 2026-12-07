@@ -3,6 +3,7 @@ import mem
 import phy
 import rx
 import tx
+import usb_descriptors
 import usb_types
 
 //> `UsbDataArbiter` resolves the one shared-resource decision left in the
@@ -105,10 +106,10 @@ mod UsbDataArbiter {
 }
 
 //> `UsbUart` is the composition root of the USB device, tying the PHY,
-//> packet engines, data arbiter, tx arbiter, and the ep0/serial endpoints to
-//> the byte pipes; it also arbitrates the shared tx byte source (descriptor ROM
-//> vs. snapshot RAM) and re-arms data toggles on SET_CONFIGURATION per
-//> USB 2.0 §9.1.1.5.
+//> packet engines, data arbiter, tx arbiter, descriptor server and the
+//> ep0/serial endpoints to the byte pipes; it also arbitrates the shared
+//> tx byte source (descriptor server vs. snapshot RAM) and re-arms data
+//> toggles on SET_CONFIGURATION per USB 2.0 §9.1.1.5.
 mod UsbUart {
     incoming clock : Clock
     incoming reset : Bit
@@ -245,37 +246,16 @@ mod UsbUart {
         initial it <= 0w7
         it <= txpacket.fetch.addr
     }
-    wire rom_page : Word[8] {
-        it := match ep0.resp_sel {
-            with 0w3 => 0w8
-            with 1w3 => 18w8
-            with 2w3 => 93w8
-            with 3w3 => 97w8
-            with 4w3 => 107w8
-            else => 0w8
-        }
-    }
-    reg rom_base_r : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset => 0w8
-            when ep0.resp_req => rom_page + ep0.resp_base[8..0]
-            else => it
-        }
-    }
-    reg rom_addr_r : Word[8] {
-        initial it <= 0w8
-        it <= rom_base_r + word(0w1, byte_rd_addr)
-    }
-    mod descrom of mem::DescRom {
-        it.clock := clock
-        it.ra := rom_addr_r
+    mod descriptors of usb_descriptors::DescriptorServer {
+        it.clock      := clock
+        it.reset      := reset
+        ep0.desc      :=: it.ep0
+        it.fetch.addr := txpacket.fetch.addr
     }
     wire tx_byte : Word[8] {
         it := if {
             when arbiter.tx_owner == #Serial => loader.snap_rd
-            when ep0.resp_sel == 6w3 => 0w8
-            else => descrom.rd
+            else => descriptors.fetch.data
         }
     }
 }

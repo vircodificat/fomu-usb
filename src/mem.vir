@@ -1,9 +1,9 @@
 import usb_types
 // USB storage and the bulk endpoint's data plane: the two byte FIFOs
-// (TxFifo / RxFifo), the descriptor ROM and UsbByteStream
-// (packet-level <-> byte-pipe adaptation).  The other two RAMs live
-// with their owners: rx::RxRam (received payload) and tx::SnapRam
-// (the snapshot the loader freezes bulk-IN responses into).
+// (TxFifo / RxFifo) and UsbByteStream (packet-level <-> byte-pipe
+// adaptation).  The other memories live with their owners: rx::RxRam
+// (received payload), tx::SnapRam (the snapshot the loader freezes
+// bulk-IN responses into) and usb_descriptors::DescRom.
 
 //> `TxFifo` decouples byte producers from the bit-serial USB transmitter,
 //> absorbing bursts so transmit pacing is never limited by the producer;
@@ -122,21 +122,6 @@ mod RxFifo {
             }
         }
     }
-}
-
-//> `DescRom` holds the immutable USB descriptor image (built from an
-//> external file at synthesis time) as a byte-addressed lookup, letting
-//> enumeration requests be served from a constant table instead of
-//> runtime logic.
-pub mod DescRom {
-    incoming clock : Clock
-    incoming ra : Word[8]
-    outgoing reg rd : Word[8] {
-        it <= mem[dyn ra]
-    }
-
-    @image("mem/desc_rom.bin")
-    memory mem[256] : Word[8]
 }
 
 //> `UsbByteStream` is the bulk endpoint's data plane: it adapts packet-level

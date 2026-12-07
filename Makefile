@@ -40,7 +40,7 @@ EXT_SRVS := $(PADS_SV)
 # Core = everything a TB that doesn't drive the echo path can elaborate
 # without build/echo.sv; USB_BUILD adds echo/uart on top for the serial
 # TB and synth.
-USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/rx.sv build/tx.sv build/mem.sv build/usb.sv build/phy.sv build/nrzi.sv build/bitstuffing.sv
+USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/rx.sv build/tx.sv build/mem.sv build/usb.sv build/usb_descriptors.sv build/usb_desc_table.sv build/phy.sv build/nrzi.sv build/bitstuffing.sv
 USB_BUILD := $(USB_BUILD_CORE) build/board_por.sv build/board_pads.sv build/echo.sv build/uart.sv
 
 # Testbench sources.  tb/usb_host_bfm.v is an include file (tasks/macros
@@ -77,7 +77,7 @@ build/html/%.html: wiki/%.md build/html/style.header.html | build/html
 	    --metadata pagetitle="$*" $< \
 	    | sed -E 's/href="([^"#?]*)\.md"/href="\1.html"/g' > $@
 
-.PHONY: all build test synth tools clean html
+.PHONY: all build test synth tools clean html descriptors
 .DEFAULT_GOAL := all
 
 all: build test synth
@@ -90,6 +90,7 @@ all: build test synth
 ## invariant guarded against the ext mod drifting into codegen and
 ## died with the platform export.
 build:
+	python3 scripts/gen_descriptors.py --check
 	$(VIR) build
 	@test -s build/top.sv || { \
 	    echo 'FAIL: build/top.sv is empty -- no platform wrapper emitted'; \
@@ -99,6 +100,12 @@ build:
 	# into build/ manually (a stale manual copy once made vir upload
 	# synthesize old RTL, and a fresh one now collides with vir's own
 	# copy: 'Re-definition of module').
+
+## descriptors — regenerate mem/desc_rom.bin and src/usb_desc_table.vir
+## from scripts/gen_descriptors.py (the single descriptor source).  Both
+## outputs are checked in; `build` fails if they are stale.
+descriptors:
+	python3 scripts/gen_descriptors.py
 
 ## test — the PoC's primary acceptance: all iverilog testbenches pass.
 test: build test-crc test-usb-phy test-usb-serial

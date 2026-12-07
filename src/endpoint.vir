@@ -1,3 +1,5 @@
+import usb_desc_table
+import usb_descriptors
 import usb_types
 
 //> The USB endpoint protocol mods: Ep0 (the EP0 control endpoint:
@@ -29,8 +31,9 @@ import usb_types
 //> DATA1; the status-stage data packet is a zero-length DATA1 packet:
 //> the device sends it in response to an IN token (control write /
 //> no data stage) and ACKs the host's DATA1 ZLP after an OUT token
-//> (control read).  Descriptor bytes are pulled by tx::TxPacket from
-//> the core ROM via (resp_sel, resp_base + fetch.addr).
+//> (control read).  Descriptor bytes are served by
+//> usb_descriptors::DescriptorServer from the select / offset EP0 arms
+//> on its `desc` socket.
 enum type Ep0State {
     Idle    = 0w4
     RcvReq  = 1w4
@@ -47,7 +50,8 @@ enum type Ep0State {
 //> EP0: the control endpoint.  Runs one control transfer at a time:
 //> SETUP (tk_setup_r + the 8-byte request packet) -> parse / setup /
 //> arm pipeline -> data stage (descriptor bytes served by
-//> mem::DescRom through resp_sel / resp_base) -> status handshake.
+//> usb_descriptors::DescriptorServer, armed on `desc`) -> status
+//> handshake.
 //> Supported requests: GET_DESCRIPTOR (device / config / string
 //> 0-2), GET_STATUS(device), SET_ADDRESS, SET_CONFIGURATION(0/1),
 //> SET_CONTROL_LINE_STATE; anything else is STALLed until the next
@@ -88,6 +92,17 @@ pub mod Ep0 {
     //> Central grant: the incoming ACK belongs to EP0 (usb::UsbDataArbiter
     //> routed it here because EP0 was waiting).
     incoming hs_ack : Bit
+
+    //> The descriptor store: GET_DESCRIPTOR lookups for the request
+    //> decode, and the select / offset each response streams from.
+    client socket desc of usb_descriptors::DescPort {
+        it.req_type  := decode.req_type
+        it.req_index := decode.req_index
+        it.len_sel   := decode.p_sel
+        it.arm       := resp_req
+        it.sel       := resp_sel
+        it.base      := resp_base
+    }
 
     //> The token decode's registered facts, decoded ONCE in
     //> rx::RxPacketCore beside the lane registers (the address/CRC
@@ -172,6 +187,8 @@ pub mod Ep0 {
         it.dt_valid    := dt_valid
         it.dat         := dat
         it.dt_head     := dt_head
+        it.found_sel   := desc.req_sel
+        it.dlen        := desc.len
     }
     mod send of Ep0SendEngine {
         it.clock       := clock
@@ -192,7 +209,9 @@ pub mod Ep0 {
     //> 1-clock response request for the core's arbiter.
     //> resp_req is default low, pulsed by each arm; the params hold
     //> between pulses (the tx PHY latches pid / len at the pulse,
-    //> sel / base are consumed while the packet streams).
+    //> sel / base are consumed while the packet streams).  Ep0 is the
+    //> only responder whose bytes come from the descriptor store; the
+    //> select and offset go out on `desc`.
     outgoing reg resp_req : Bit {
         initial it <= false
         it <= if {
@@ -230,19 +249,19 @@ pub mod Ep0 {
             else => it
         }
     }
-    //> Descriptor select (the core ROM's bank: 0 device, 1 config,
-    //> 2/3/4 strings, 6 status).
-    outgoing reg resp_sel : Word[3] {
-        initial it <= 0w3
+    //> Descriptor select (ACK / ZLP responses carry no payload, so
+    //> their select is arbitrary).
+    reg resp_sel : usb_desc_table::DescSel {
+        initial it <= #Device
         it <= if {
-            when (st == #RcvReq) && decode.req_acc_r => 0w3
+            when (st == #RcvReq) && decode.req_acc_r => #Device
             when (st == #Send) && tk_in_r => send.sel
-            when (st == #StatusI) && tk_in_r => 0w3
+            when (st == #StatusI) && tk_in_r => #Device
             else => it
         }
     }
     //> Descriptor byte offset the response starts at.
-    outgoing reg resp_base : Word[10] {
+    reg resp_base : Word[10] {
         initial it <= 0w10
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => 0w10
@@ -362,6 +381,21 @@ mod Ep0ReqDecode {
     //> Payload head window, packet bytes 0..7 (rx::RxPacketCore's flopped
     //> head shadow -- only the 8-byte SETUP request header is read).
     incoming dt_head : Word[64]
+    //> The descriptor store's answers (via endpoint::Ep0's `desc`
+    //> socket): the descriptor req_type / req_index name, and the
+    //> length of p_sel.
+    incoming found_sel : usb_desc_table::DescSel
+    incoming dlen      : Word[7]
+
+    //> GET_DESCRIPTOR lookup, from the REGISTERED request bytes (the
+    //> parse runs one clock after the SETUP data, so the registered
+    //> view is current): wValue high (type) and low (index).
+    outgoing req_type : Word[8] {
+        it := rq3
+    }
+    outgoing req_index : Word[8] {
+        it := rq2
+    }
 
     wire dt        : usb_types::DataRec {
         it := dat
@@ -381,36 +415,6 @@ mod Ep0ReqDecode {
     //> clock after the SETUP data, so the registered view is current).
     wire w_length : Word[16] {
         it := word(rq7, rq6)
-    }
-    //> GET_DESCRIPTOR select from the registered request bytes: 0
-    //> device, 1 config, 2/3/4 string 0/1/2 (rq2 = index), 7 invalid
-    //> (-> STALL).  A named wire because the FSM must not read the
-    //> previous request's `sel` when sizing `remain` -- the parse runs
-    //> off the REGISTERED request bytes.
-    wire new_sel : Word[3] {
-        it := match rq3 {
-            with 0x01w8 => 0w3
-            with 0x02w8 => 1w3
-            with 0x03w8 match rq2 {
-                with 0x00w8 => 2w3
-                with 0x01w8 => 3w3
-                with 0x02w8 => 4w3
-                else        => 7w3
-            }
-            else => 7w3
-        }
-    }
-    //> Descriptor lengths by select -- must match the core's desc ROM:
-    //> sel 0=device 1=config 2=str0 3=str1 4=str2 6=status.
-    wire dlen : Word[7] {
-        it := match p_sel {
-            with 0w3 => 18w7
-            with 1w3 => 75w7
-            with 2w3 => 4w7
-            with 3w3 => 10w7
-            with 4w3 => 32w7
-            else     => 2w7
-        }
     }
 
     // ---- registered data-stage accepts --------------------------------
@@ -497,10 +501,10 @@ mod Ep0ReqDecode {
     //> rewritten in PARSE before any reader (SETUP) looks at it.
     //>
     //> Decoded descriptor select.
-    outgoing reg p_sel : Word[3] {
-        initial it <= 0w3
+    outgoing reg p_sel : usb_desc_table::DescSel {
+        initial it <= #Device
         it <= if {
-            when st == #Parse => new_sel
+            when st == #Parse => found_sel
             else => it
         }
     }
@@ -549,7 +553,7 @@ mod Ep0ReqDecode {
     reg p_valid : Bit {
         initial it <= false
         it <= if {
-            when st == #Parse => ((rq1 == 0x06w8) && (new_sel != 7w3))
+            when st == #Parse => ((rq1 == 0x06w8) && (found_sel != #None))
             || ((rq1 == 0w8) && (rq0 == 0x80w8))
             || (rq1 == 0x05w8)
             || ((rq1 == 0x09w8) && ((rq2 == 0x01w8) || (rq2 == 0w8)))
@@ -641,9 +645,9 @@ mod Ep0ReqDecode {
     }
     //> Descriptor data-stage length, min(wLength, dlen(p_sel)),
     //> precomputed in SETUP so remain's Arm load is
-    //> register-to-register.  dlen <= 75 < 128, so the compare only
-    //> needs the low bits: wLength >= 128 means the descriptor
-    //> length wins outright.
+    //> register-to-register.  dlen < 128 (scripts/gen_descriptors.py
+    //> asserts it), so the compare only needs the low bits: wLength
+    //> >= 128 means the descriptor length wins outright.
     outgoing reg p_dremain_r : Word[7] {
         initial it <= 0w7
         it <= if {
@@ -684,7 +688,7 @@ mod Ep0SendEngine {
     //> Decoded request facts (from endpoint::Ep0ReqDecode).
     incoming p_action    : Word[3]
     incoming p_wlen0     : Bit
-    incoming p_sel       : Word[3]
+    incoming p_sel       : usb_desc_table::DescSel
     incoming p_wlen      : Word[16]
     incoming p_dremain_r : Word[7]
 
@@ -750,11 +754,11 @@ mod Ep0SendEngine {
     }
 
     //> Current descriptor select.
-    outgoing reg sel : Word[3] {
-        initial it <= 0w3
+    outgoing reg sel : usb_desc_table::DescSel {
+        initial it <= #Device
         it <= if {
-            when reset || bus_reset => 0w3
-            when (st == #Arm) && (p_action == 2w3) => 6w3
+            when reset || bus_reset => #Device
+            when (st == #Arm) && (p_action == 2w3) => #Status
             when (st == #Arm) && (p_action == 3w3) => p_sel
             else => it
         }
