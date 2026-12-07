@@ -16,10 +16,10 @@ import usb_types
 pub mod UsbCore {
     incoming clock : Clock
     incoming por_done : Bit
-    client socket usb of usb_types::UsbTxRx
+    forward socket usb of usb_types::UsbTxRx
 
-    client socket rx of Pipe[Word[8]]
-    server socket tx of Pipe[Word[8]]
+    forward socket rx of Pipe[Word[8]]
+    reverse socket tx of Pipe[Word[8]]
 
     //> Holds the core in reset until the power-on reset finishes.
     reg reset : Bit {

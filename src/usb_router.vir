@@ -77,7 +77,7 @@ pub mod EpRouter {
     //> 1-clock pulse: the packet in flight has left the wire.
     incoming tx_done : Bit
 
-    server socket ep0 of usb_types::EpPort
+    reverse socket ep0 of usb_types::EpPort
         where it.hs_ack dependson ep0.ack_wait
         where it.dat dependson dat
     {
@@ -89,7 +89,7 @@ pub mod EpRouter {
         it.dt_take    := dt_take0
         it.hs_ack     := hs_ack_r && it.ack_wait
     }
-    server socket ep1 of usb_types::EpPort
+    reverse socket ep1 of usb_types::EpPort
         where it.hs_ack dependson ep0.ack_wait, ep1.ack_wait
         where it.dat dependson dat
     {
@@ -101,7 +101,7 @@ pub mod EpRouter {
         it.dt_take    := dt_take1
         it.hs_ack     := hs_ack_r && !ep0.ack_wait && it.ack_wait
     }
-    server socket ep2 of usb_types::EpPort
+    reverse socket ep2 of usb_types::EpPort
         where it.hs_ack dependson ep0.ack_wait, ep1.ack_wait, ep2.ack_wait
         where it.dat dependson dat
     {
@@ -241,7 +241,7 @@ pub mod EpRouter {
     // ---- transmit side: the payload ----------------------------------------
     //> The packetizer's payload fetch, served by the owning endpoint's
     //> payload source.
-    server socket fetch of usb_types::FetchRequest
+    reverse socket fetch of usb_types::FetchRequest
         where it.data dependson ep0_payload.data, ep1_payload.data
     {
         it.data := match tx_owner {
@@ -250,14 +250,14 @@ pub mod EpRouter {
         }
     }
     //> EP0's payload source (usb_descriptors::DescriptorServer).
-    client socket ep0_payload of usb_types::FetchRequest
+    forward socket ep0_payload of usb_types::FetchRequest
         where it.addr dependson fetch.addr
     {
         it.addr := fetch.addr
     }
     //> EP1's payload source (cdc_dataplane::SnapshotLoader).  EP2 never sends a
     //> payload.
-    client socket ep1_payload of usb_types::FetchRequest
+    forward socket ep1_payload of usb_types::FetchRequest
         where it.addr dependson fetch.addr
     {
         it.addr := fetch.addr

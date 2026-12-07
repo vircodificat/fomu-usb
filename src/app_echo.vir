@@ -31,8 +31,8 @@ import lib_fifo
 pub mod EchoServer {
     incoming clock : Clock
 
-    server socket usb_rx of Pipe[Word[8]]
-    client socket usb_tx of Pipe[Word[8]]
+    reverse socket usb_rx of Pipe[Word[8]]
+    forward socket usb_tx of Pipe[Word[8]]
 
     outgoing txd : Bit
     incoming rxd : Bit

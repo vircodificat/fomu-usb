@@ -51,7 +51,7 @@ pub mod DescriptorServer {
     incoming clock : Clock
     incoming reset : Bit
 
-    server socket ep0 of DescPort {
+    reverse socket ep0 of DescPort {
         it.req_sel := facts.req_sel
         it.len     := facts.len
     }
@@ -59,7 +59,7 @@ pub mod DescriptorServer {
     //> The armed response's payload bytes: three registered stages (the
     //> fetch address, the ROM address, the ROM read), or zero for
     //> #Status.
-    server socket fetch of usb_types::FetchRequest
+    reverse socket fetch of usb_types::FetchRequest
         where it.data dependson ep0.sel
     {
         it.data := match ep0.sel {

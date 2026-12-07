@@ -53,7 +53,7 @@ pub mod Top for ice40::Fomu {
     mod echo of app_echo::EchoServer {
         it.clock := clock
 
-        it.usb_rx         :=: usb_core.rx
+        it.usb_rx   :=: usb_core.rx
         usb_core.tx :=: it.usb_tx
     }
 

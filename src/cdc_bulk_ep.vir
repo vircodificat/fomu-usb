@@ -53,7 +53,7 @@ pub mod CdcBulkEp {
     //> Endpoint 1's connection to the core (usb_router::EpRouter).
     //> Bulk-IN payloads stream from the snapshot (cdc_dataplane::SnapshotLoader,
     //> loaded on snap_load).
-    client socket port of usb_types::EpPort {
+    forward socket port of usb_types::EpPort {
         // an OUT to EP1 is armed: accept the data packet that follows
         it.dt_want  := ser_busy
         // our IN packet is in flight (see CdcBulkIn)
@@ -352,7 +352,7 @@ pub mod NakEndpoint {
     incoming clock : Clock
     incoming reset : Bit
 
-    client socket port of usb_types::EpPort {
+    forward socket port of usb_types::EpPort {
         it.dt_want  := false
         it.ack_wait := false
         it.resp     := if {

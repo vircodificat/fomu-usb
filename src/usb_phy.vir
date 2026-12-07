@@ -13,10 +13,10 @@ pub mod Phy {
     incoming clock : Clock
     incoming reset : Bit
 
-    server socket tx of TxBitStream
-    client socket rx of RxBitStream
+    reverse socket tx of TxBitStream
+    forward socket rx of RxBitStream
 
-    client socket pads of usb_types::UsbTxRx {
+    forward socket pads of usb_types::UsbTxRx {
         it.dp_tx         := txphy.dp
         it.dn_tx         := txphy.dn
         it.output_enable := txphy.output_enable
@@ -164,7 +164,7 @@ mod RxPhy {
     //>
     //> `bus_reset` strobes mods outside the packet stream, so it
     //> stays a separate output below.
-    client socket rx of RxBitStream {
+    forward socket rx of RxBitStream {
         it.event := if {
             when sop => @Valid(@Sop())
             when eop => @Valid(@Eop())
@@ -366,7 +366,7 @@ mod TxPhy {
     //> the guard->data edge (the packet's first raw bit, the sync
     //> pattern's leading 0) and at the final clock of every
     //> non-stuffed Data bit time.
-    server socket tx of TxBitStream {
+    reverse socket tx of TxBitStream {
         it.ready   := in_idle
         it.consume := consume
         it.done    := done_r

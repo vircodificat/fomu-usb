@@ -10,7 +10,7 @@ import usb_types
 pub ext mod UsbPads {
     outgoing usb_dp : Bit
     outgoing usb_dn : Bit
-    server socket usb of usb_types::UsbTxRx
+    reverse socket usb of usb_types::UsbTxRx
 }
 
 //> `ActivityLed` stretches 1-clock activity pulses into a visible LED

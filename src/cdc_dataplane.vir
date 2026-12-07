@@ -26,8 +26,8 @@ pub mod CdcDataPlane {
     }
     incoming tx_pop : Bit
 
-    client socket rx of Pipe[Word[8]]
-    server socket tx of Pipe[Word[8]]
+    forward socket rx of Pipe[Word[8]]
+    reverse socket tx of Pipe[Word[8]]
 
     //> Absorbs one whole received packet (64 bytes), so the byte-pipe
     //> consumer drains at its own pace.
@@ -190,7 +190,7 @@ pub mod SnapshotLoader {
 
     //> The snapshot's bytes (two registered stages: the fetch address,
     //> the RAM read).
-    server socket fetch of usb_types::FetchRequest {
+    reverse socket fetch of usb_types::FetchRequest {
         it.data := snapram.rd
     }
 

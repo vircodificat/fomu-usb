@@ -15,7 +15,7 @@ pub mod TxPacket {
     incoming reset : Bit
     incoming tx_start : Valid[usb_types::TxRec]
 
-    client socket tx of usb_phy::TxBitStream
+    forward socket tx of usb_phy::TxBitStream
         where it.start dependson tx_start
     {
         it.start   := start_i
@@ -32,7 +32,7 @@ pub mod TxPacket {
         it := tx.done
     }
 
-    client socket fetch of usb_types::FetchRequest {
+    forward socket fetch of usb_types::FetchRequest {
         it.addr := preload_bit[10..3]
     }
 

@@ -81,7 +81,7 @@ pub mod Ep0 {
     //> progress (USB 2.0 §8.5.2.2); IN arms the data stage / status
     //> ZLP; OUT is never reacted to directly (the status-stage data
     //> packet arrives via dt_take).
-    client socket port of usb_types::EpPort {
+    forward socket port of usb_types::EpPort {
         it.dt_want  := ep0_busy || (ep0_stalling && it.last_out)
         it.ack_wait := st == #WaitAck
         it.resp     := if {
@@ -96,7 +96,7 @@ pub mod Ep0 {
     //> The descriptor store: GET_DESCRIPTOR lookups for the request
     //> decode, and the select / offset each response streams from (the
     //> store serves the payload bytes to the router itself).
-    client socket desc of usb_descriptors::DescPort {
+    forward socket desc of usb_descriptors::DescPort {
         it.req_type  := decode.req_type
         it.req_index := decode.req_index
         it.len_sel   := decode.p_sel

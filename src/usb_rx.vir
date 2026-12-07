@@ -30,7 +30,7 @@ pub mod RxPacketCore {
     //> registered facts (timing: see DECISIONS.md#d01).
     incoming dev_addr : Word[7]
 
-    server socket rx of usb_phy::RxBitStream
+    reverse socket rx of usb_phy::RxBitStream
 
     // ---- the rx socket, matched into framing events ---------------------
     wire inp : Valid[Bit] {
