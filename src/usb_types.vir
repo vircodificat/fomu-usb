@@ -87,11 +87,46 @@ pub struct type TxRec {
     len : Word[7]
 }
 
-//> Who owns the shared packetizer: which responder (EP0 reply, serial
-//> endpoint reply, EP2 NAK) the current or last transmission belongs to.
-pub enum type TxOwner {
-    None   = 0w2
-    Ep0    = 1w2
-    Serial = 2w2
-    Ep2Nak = 3w2
+//> The registered facts of the most recent token on the decoded-packet
+//> lane (rx::RxPacketCore decodes them once; see DECISIONS.md#d01).
+pub struct type TokenFacts {
+    //> 1-clock pulse: a new token arrived.
+    edge : Bit
+    //> Level: the token is addressed to this device (good CRC, address
+    //> match).
+    ours : Bit
+    pid  : Pid
+    endp : Word[4]
+}
+
+//> One endpoint's connection to the device core (client: the endpoint,
+//> server: usb_router::EpRouter).  Everything an endpoint sees of the
+//> bus, and everything it says back, crosses this socket.
+pub socket EpPort {
+    // ---- core -> endpoint: the receive side ---------------------------
+    //> 1-clock pulses (registered, one per token): a token addressed to
+    //> this device and endpoint.
+    incoming tk_in    : Bit
+    incoming tk_out   : Bit
+    incoming tk_setup : Bit
+    //> Level: the device's most recent token was an OUT to this
+    //> endpoint, so the data packet that follows belongs here.
+    incoming last_out : Bit
+    //> The received data packet's record (held from its EOP to the next
+    //> SOP; read it while dt_take pulses or one clock after).
+    incoming dat : DataRec
+    //> 1-clock grant: the received data packet is this endpoint's.
+    incoming dt_take : Bit
+    //> The received ACK acknowledges this endpoint's packet.
+    incoming hs_ack : Bit dependson ack_wait
+
+    // ---- endpoint -> core ---------------------------------------------
+    //> This endpoint would accept the next data packet.
+    outgoing dt_want : Bit dependson last_out
+    //> This endpoint's packet is in flight, awaiting the host's ACK.
+    outgoing ack_wait : Bit
+    //> 1-clock request: transmit this response.  A response with a
+    //> payload streams it from the endpoint's payload source (a
+    //> FetchRequest server wired to the router).
+    outgoing resp : Valid[TxRec]
 }

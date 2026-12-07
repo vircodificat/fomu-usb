@@ -133,24 +133,16 @@ pub mod UsbByteStream {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
+    //> 1-clock pulse: the serial endpoint accepted the OUT packet now
+    //> on the lane (endpoint::Serial's accept); move its payload from
+    //> the rx packet RAM into the rx FIFO.
     incoming ser_accept : Bit
-    incoming pkt : Valid[usb_types::RxPacketInfo]
+    //> The lane's data record (rx::RxPacketCore's dat).
+    incoming dat : usb_types::DataRec
     incoming dt_rd_data : Word[8]
 
-    //> The data record decoded from the broadcast lane (defaults read
-    //> nowhere: the accept path is gated by the arbiter's dt grant).
-    wire dt     : usb_types::DataRec {
-        it := match pkt {
-            with @Valid(@Data(d)) => d
-            else => ${
-                pid=#Data0,
-                len=0w7,
-                crc_ok=false,
-            }
-        }
-    }
     wire dt_len : Word[7] {
-        it := dt->len
+        it := dat->len
     }
     incoming tx_pop : Bit
 
@@ -292,7 +284,7 @@ pub mod UsbByteStream {
     wire rx_sum : Word[8] {
         it := word(0w1, rxfifo.count) + word(0w1, dt_len)
     }
-    outgoing rx_room_ok : Bit dependson pkt {
+    outgoing rx_room_ok : Bit dependson dat {
         it := rx_sum <= 64w8
     }
 }

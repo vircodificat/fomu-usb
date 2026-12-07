@@ -45,9 +45,8 @@ mod DescRom {
 //> `DescriptorServer` owns every descriptor fact: the ROM, the
 //> select -> (page, length) table, the GET_DESCRIPTOR type/index ->
 //> select map, and the bytes a response streams (ROM bytes, or zeros
-//> for #Status).  EP0 arms a response on `ep0`; the packetizer pulls
-//> its bytes on `fetch` (three registered stages: the fetch address,
-//> the ROM address, the ROM read).
+//> for #Status).  EP0 arms a response on `ep0`; the router pulls its
+//> bytes on `fetch`.
 pub mod DescriptorServer {
     incoming clock : Clock
     incoming reset : Bit
@@ -57,6 +56,9 @@ pub mod DescriptorServer {
         it.len     := facts.len
     }
 
+    //> The armed response's payload bytes: three registered stages (the
+    //> fetch address, the ROM address, the ROM read), or zero for
+    //> #Status.
     server socket fetch of usb_types::FetchRequest
         where it.data dependson ep0.sel
     {

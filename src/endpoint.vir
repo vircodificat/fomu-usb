@@ -4,17 +4,14 @@ import usb_types
 
 //> The USB endpoint protocol mods: Ep0 (the EP0 control endpoint:
 //> SETUP -> parse/setup/arm -> data stage -> status handshake, plus
-//> the CDC requests) and Serial (the EP1 bulk endpoint: data toggles
-//> + ACK/NAK/arm decisions).  Both claim their own tokens off the
-//> broadcast usb_types::RxPacketInfo lane and answer with 1-clock tx
-//> response requests for tx::UsbArbiter.  The EP2 notification
-//> endpoint has no protocol mod of its own: it always NAKs; its token
-//> claims are in usb::UsbDataArbiter and its NAK response in
-//> tx::UsbArbiter.  Each protocol mod is
-//> factored into functional helpers: Ep0 into Ep0ReqDecode (request
-//> latch + decode) and Ep0SendEngine (data-stage datapath); Serial
-//> into SerialOutData (accept/reject) and SerialInData
-//> (arm/retransmit).
+//> the CDC requests), Serial (the EP1 bulk endpoint: data toggles
+//> + ACK/NAK/arm decisions) and NakEndpoint (EP2, always NAKs).  Each
+//> plugs into usb_router::EpRouter through a usb_types::EpPort: claimed
+//> tokens, granted data packets and ACKs in; 1-clock response requests
+//> out.  Ep0 and Serial are factored into functional helpers: Ep0
+//> into Ep0ReqDecode (request latch + decode) and Ep0SendEngine
+//> (data-stage datapath); Serial into SerialOutData (accept/reject)
+//> and SerialInData (arm/retransmit).
 //>
 //> usb_ep0 -- control transfer state machine (USB 2.0 §8.5.5) + CDC
 //> requests.  Every reg's next-state below is a priority chain,
@@ -48,19 +45,17 @@ enum type Ep0State {
 }
 
 //> EP0: the control endpoint.  Runs one control transfer at a time:
-//> SETUP (tk_setup_r + the 8-byte request packet) -> parse / setup /
+//> SETUP (port.tk_setup + the 8-byte request packet) -> parse / setup /
 //> arm pipeline -> data stage (descriptor bytes served by
 //> usb_descriptors::DescriptorServer, armed on `desc`) -> status
 //> handshake.
 //> Supported requests: GET_DESCRIPTOR (device / config / string
 //> 0-2), GET_STATUS(device), SET_ADDRESS, SET_CONFIGURATION(0/1),
 //> SET_CONTROL_LINE_STATE; anything else is STALLed until the next
-//> SETUP.  Claims its own tokens off the broadcast decoded-packet lane
-//> (matched against the shared registered decode in rx::RxPacketCore),
-//> states its DATA appetite via ep0_dt_want, and answers
-//> with 1-clock tx response requests (resp_req + held params) for the
-//> core's response arbiter, plus the device status (dev_addr,
-//> configured).
+//> SETUP.  Sees the bus through its EpPort (claimed tokens, granted
+//> data packets and ACKs), states its DATA appetite there and answers
+//> with 1-clock response requests; also owns the device status
+//> (dev_addr, configured, set_cfg).
 //>
 //> Factored into three mods: this top keeps the transfer FSM (st),
 //> the tx response request registers and the device status;
@@ -77,24 +72,32 @@ pub mod Ep0 {
     //> Bus reset strobe (via the core, from phy::RxPhy): flushes any
     //> transfer in progress.
     incoming bus_reset : Bit
-    //> The broadcast decoded-packet lane (usb_types::RxPacketInfo): EP0 claims
-    //> its own tokens here (it IS endpoint 0 and owns the device address),
-    //> and reads its data record from the lane's @Data variant.
-    incoming pkt : Valid[usb_types::RxPacketInfo]
-    //> Central grant: the DATA-accept arbitration (usb::UsbDataArbiter)
-    //> gave this data packet to EP0 (1-clock pulse).
-    incoming dt_valid : Bit
     //> Payload head window, packet bytes 0..7 (rx::RxPacketCore's flopped
     //> head shadow -- EP0 only ever reads the 8-byte request header:
     //> the SETUP packet, or the status-stage ZLP which has no payload;
     //> never the payload RAM bytes 8..63).
     incoming dt_head : Word[64]
-    //> Central grant: the incoming ACK belongs to EP0 (usb::UsbDataArbiter
-    //> routed it here because EP0 was waiting).
-    incoming hs_ack : Bit
+
+    //> Endpoint 0's connection to the core (usb_router::EpRouter).
+    //> SETUP starts a control transfer and aborts any transfer in
+    //> progress (USB 2.0 §8.5.2.2); IN arms the data stage / status
+    //> ZLP; OUT is never reacted to directly (the status-stage data
+    //> packet arrives via dt_take).
+    client socket port of usb_types::EpPort {
+        it.dt_want  := ep0_busy || (ep0_stalling && it.last_out)
+        it.ack_wait := st == #WaitAck
+        it.resp     := if {
+            when resp_req => @Valid(${pid=resp_pid, len=resp_len})
+            else          => @Invalid()
+        }
+    }
+    // An OUT to EP0 needs no reaction of its own: the data packet that
+    // follows arrives via dt_take.
+    unused port.tk_out
 
     //> The descriptor store: GET_DESCRIPTOR lookups for the request
-    //> decode, and the select / offset each response streams from.
+    //> decode, and the select / offset each response streams from (the
+    //> store serves the payload bytes to the router itself).
     client socket desc of usb_descriptors::DescPort {
         it.req_type  := decode.req_type
         it.req_index := decode.req_index
@@ -104,76 +107,6 @@ pub mod Ep0 {
         it.base      := resp_base
     }
 
-    //> The token decode's registered facts, decoded ONCE in
-    //> rx::RxPacketCore beside the lane registers (the address/CRC
-    //> match gets its own cycle -- see DECISIONS.md#d01).
-    incoming tok_match_r : Bit
-    incoming tok_pid_r : usb_types::Pid
-    incoming tok_endp_r : Word[4]
-    incoming tok_edge_r : Bit
-
-    // ---- token self-claims ----------------------------------------------
-    //> EP0 is endpoint 0; stage 2 of the decode: the claims, 1-clock
-    //> pulses (one per token), matching the registered facts against this
-    //> endpoint's number.  SETUP starts a control transfer and aborts any
-    //> transfer in progress (USB 2.0 §8.5.2.2); IN arms the data stage /
-    //> status ZLP; OUT is never reacted to directly (the status-stage
-    //> data packet arrives via dt_valid).
-    wire ep_num : Word[4] {
-        it := 0w4
-    }
-    // ---- stage 2: the claims (1-clock pulses, one per token) --------------
-    wire tk_setup_i : Bit {
-        it := tok_edge_r && tok_match_r && (tok_pid_r == #Setup) && (tok_endp_r == ep_num)
-    }
-    wire tk_in_i : Bit {
-        it := tok_edge_r && tok_match_r && (tok_pid_r == #In) && (tok_endp_r == ep_num)
-    }
-    reg tk_setup_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tk_setup_i
-        }
-    }
-    reg tk_in_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tk_in_i
-        }
-    }
-
-    // ---- the data record off the lane ------------------------------------
-    //> The @Data variant decoded (defaults read nowhere: every consumer
-    //> is gated by dt_valid, the arbiter's accept grant).
-    wire dat : usb_types::DataRec {
-        it := match pkt {
-            with @Valid(@Data(d)) => d
-            else => ${pid=#Data0, len=0w7, crc_ok=false}
-        }
-    }
-
-    // ---- endpoint policy: DATA want + ACK matching ------------------------
-    //> The last token addressed to EP0 was an OUT: while EP0 is stalled,
-    //> EP0 (not the serial endpoint) should accept the data packet that
-    //> follows -- the arbiter decides contention, EP0 owns this fact.
-    //> Reads the REGISTERED token facts, keeping this cone shallow.
-    reg last_out_ep0 : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => if {
-                when tok_match_r => (tok_pid_r == #Out) && (tok_endp_r == ep_num)
-                else => it
-            }
-        }
-    }
-    //> EP0 would accept the incoming data packet (it expects one, or it
-    //> is stalled and this is the stalled transfer's own data stage).
-    outgoing ep0_dt_want : Bit {
-        it := ep0_busy || (ep0_stalling && last_out_ep0)
-    }
     // ---- request decode + send engine ---------------------------------
     //> The SETUP latch + request-decode pipeline (endpoint::Ep0ReqDecode)
     //> and the data-stage send engine (endpoint::Ep0SendEngine).  The
@@ -184,8 +117,8 @@ pub mod Ep0 {
         it.reset       := reset
         it.bus_reset   := bus_reset
         it.st          := st
-        it.dt_valid    := dt_valid
-        it.dat         := dat
+        it.dt_valid    := port.dt_take
+        it.dat         := port.dat
         it.dt_head     := dt_head
         it.found_sel   := desc.req_sel
         it.dlen        := desc.len
@@ -195,9 +128,9 @@ pub mod Ep0 {
         it.reset       := reset
         it.bus_reset   := bus_reset
         it.st          := st
-        it.tk_setup    := tk_setup_r
-        it.tk_in       := tk_in_r
-        it.hs_ack      := hs_ack
+        it.tk_setup    := port.tk_setup
+        it.tk_in       := port.tk_in
+        it.hs_ack      := port.hs_ack
         it.p_action    := decode.p_action
         it.p_wlen0     := decode.p_wlen0
         it.p_sel       := decode.p_sel
@@ -206,46 +139,44 @@ pub mod Ep0 {
     }
 
     // ---- tx response request (1-clock pulse; params held) ------------
-    //> 1-clock response request for the core's arbiter.
-    //> resp_req is default low, pulsed by each arm; the params hold
-    //> between pulses (the tx PHY latches pid / len at the pulse,
-    //> sel / base are consumed while the packet streams).  Ep0 is the
-    //> only responder whose bytes come from the descriptor store; the
-    //> select and offset go out on `desc`.
-    outgoing reg resp_req : Bit {
+    //> 1-clock response request (port.resp's tag).  resp_req is default
+    //> low, pulsed by each arm; the params hold between pulses (the
+    //> packetizer latches pid / len at the pulse, sel / base are
+    //> consumed while the packet streams).
+    reg resp_req : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            when tk_setup_r => false
+            when port.tk_setup => false
             when (st == #RcvReq) && decode.req_acc_r => true
-            when (st == #Send) && tk_in_r => true
-            when (st == #StatusI) && tk_in_r => true
+            when (st == #Send) && port.tk_in => true
+            when (st == #StatusI) && port.tk_in => true
             when (st == #StatusO) && decode.sto_acc_r => true
-            when (st == #Stall) && (dt_valid || tk_in_r) => true
+            when (st == #Stall) && (port.dt_take || port.tk_in) => true
             else => false
         }
     }
     //> Response PID: ACK, DATA0, DATA1 or STALL.
-    outgoing reg resp_pid : usb_types::Pid {
+    reg resp_pid : usb_types::Pid {
         initial it <= #Data0
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => #Ack
-            when (st == #Send) && tk_in_r => mux(send.tog, #Data1, #Data0)
-            when (st == #StatusI) && tk_in_r => #Data1
+            when (st == #Send) && port.tk_in => mux(send.tog, #Data1, #Data0)
+            when (st == #StatusI) && port.tk_in => #Data1
             when (st == #StatusO) && decode.sto_acc_r => #Ack
-            when (st == #Stall) && (dt_valid || tk_in_r) => #Stall
+            when (st == #Stall) && (port.dt_take || port.tk_in) => #Stall
             else => it
         }
     }
     //> Response payload byte count (0 for ACK / STALL / ZLP).
-    outgoing reg resp_len : Word[7] {
+    reg resp_len : Word[7] {
         initial it <= 0w7
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => 0w7
-            when (st == #Send) && tk_in_r => mux(send.remain > 64w7, 64w7, send.remain)
-            when (st == #StatusI) && tk_in_r => 0w7
+            when (st == #Send) && port.tk_in => mux(send.remain > 64w7, 64w7, send.remain)
+            when (st == #StatusI) && port.tk_in => 0w7
             when (st == #StatusO) && decode.sto_acc_r => 0w7
-            when (st == #Stall) && (dt_valid || tk_in_r) => 0w7
+            when (st == #Stall) && (port.dt_take || port.tk_in) => 0w7
             else => it
         }
     }
@@ -255,8 +186,8 @@ pub mod Ep0 {
         initial it <= #Device
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => #Device
-            when (st == #Send) && tk_in_r => send.sel
-            when (st == #StatusI) && tk_in_r => #Device
+            when (st == #Send) && port.tk_in => send.sel
+            when (st == #StatusI) && port.tk_in => #Device
             else => it
         }
     }
@@ -265,8 +196,8 @@ pub mod Ep0 {
         initial it <= 0w10
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => 0w10
-            when (st == #Send) && tk_in_r => send.base
-            when (st == #StatusI) && tk_in_r => 0w10
+            when (st == #Send) && port.tk_in => send.base
+            when (st == #StatusI) && port.tk_in => 0w10
             else => it
         }
     }
@@ -279,7 +210,7 @@ pub mod Ep0 {
         initial it <= 0w7
         it <= if {
             when reset || bus_reset => 0w7
-            when (st == #WaitAck) && hs_ack && send.send_zlp_r && decode.pend_addr
+            when (st == #WaitAck) && port.hs_ack && send.send_zlp_r && decode.pend_addr
             => decode.addr_pending
             when (st == #StatusO) && decode.sto_acc_r && decode.pend_addr => decode.addr_pending
             else => it
@@ -290,11 +221,25 @@ pub mod Ep0 {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            when (st == #WaitAck) && hs_ack && send.send_zlp_r && decode.pend_cfg
+            when (st == #WaitAck) && port.hs_ack && send.send_zlp_r && decode.pend_cfg
             => decode.cfg_pending
             when (st == #StatusO) && decode.sto_acc_r && decode.pend_cfg => decode.cfg_pending
             else => it
         }
+    }
+    reg configured_d : Bit {
+        initial it <= false
+        it <= if {
+            when reset => false
+            else => configured
+        }
+    }
+    //> 1-clock pulse, the clock after `configured` changes (a
+    //> SET_CONFIGURATION completed, or a bus reset deconfigured the
+    //> device): the bulk endpoints reset their data toggles (USB 2.0
+    //> §9.1.1.5).
+    outgoing set_cfg : Bit {
+        it := configured ^^ configured_d
     }
     // ---- endpoint state decodes -----------------------------------------
     //> EP0 expects a data packet (SETUP request or status-stage ZLP).
@@ -305,20 +250,16 @@ pub mod Ep0 {
     wire ep0_stalling : Bit {
         it := st == #Stall
     }
-    //> EP0's response is in flight: the arbiter routes the ACK here.
-    outgoing ep0_wait_ack : Bit {
-        it := st == #WaitAck
-    }
 
     // ---- the transfer FSM ----------------------------------------------
     //> Transfer state.  Next-state is one priority chain: reset,
-    //> then tk_setup_r (SETUP aborts any transfer in progress,
+    //> then port.tk_setup (SETUP aborts any transfer in progress,
     //> re-initializing the toggle), then the state cases.
     reg st : Ep0State {
         initial it <= #Idle
         it <= if {
             when reset || bus_reset => #Idle
-            when tk_setup_r => #RcvReq
+            when port.tk_setup => #RcvReq
             when it == #RcvReq => mux(decode.req_acc_r, #Parse, it)
             when it == #Parse  => #Setup
             when it == #Setup  => #Arm
@@ -333,16 +274,16 @@ pub mod Ep0 {
                 mux(decode.p_desc_in, #StatusO, #StatusI), #Send)
                 else => #Stall
             }
-            when it == #Send => mux(tk_in_r, #WaitAck, it)
+            when it == #Send => mux(port.tk_in, #WaitAck, it)
             when it == #WaitAck if {
-                when hs_ack => mux(send.send_zlp_r, #Idle,
+                when port.hs_ack => mux(send.send_zlp_r, #Idle,
                 mux(send.last_r, #StatusO, #Send))
                 // host retried the IN token (no ACK seen): re-arm the
                 // same packet (base/remain/tog unchanged)
-                when tk_in_r => mux(send.send_zlp_r, #StatusI, #Send)
+                when port.tk_in => mux(send.send_zlp_r, #StatusI, #Send)
                 else => it
             }
-            when it == #StatusI => mux(tk_in_r, #WaitAck, it)
+            when it == #StatusI => mux(port.tk_in, #WaitAck, it)
             when it == #StatusO => mux(decode.sto_acc_r, #Idle, it)
             else => it
         }
@@ -804,8 +745,8 @@ mod Ep0SendEngine {
 //> device turnaround budget).  An OUT packet that does not fit the
 //> rx FIFO whole is NAKed.
 //>
-//> Factored into three mods: this top keeps the tx response request
-//> the token claims and the ACK match;
+//> Factored into three mods: this top keeps the tx response
+//> registers and the OUT-armed state;
 //> endpoint::SerialOutData owns the bulk-OUT accept/reject decision
 //> (+ the rx toggle); endpoint::SerialInData owns the bulk-IN
 //> arm/retransmit bookkeeping (+ the tx toggle).  Every reg's
@@ -820,16 +761,6 @@ pub mod Serial {
     incoming bus_reset : Bit
     //> Pulse: SET_CONFIGURATION completed (reset the bulk toggles).
     incoming set_cfg : Bit
-    //> The broadcast decoded-packet lane (usb_types::RxPacketInfo): EP1 claims
-    //> its own tokens here (endpoint number 1) and reads its data record
-    //> from the lane's @Data variant.
-    incoming pkt : Valid[usb_types::RxPacketInfo]
-    //> Central grant: the DATA-accept arbitration (usb::UsbDataArbiter)
-    //> gave this data packet to EP1 (1-clock pulse).
-    incoming dt_valid : Bit
-    //> Central grant: the incoming ACK belongs to EP1 (usb::UsbDataArbiter
-    //> routed it here because EP0 was not waiting and EP1 was).
-    incoming hs_ack : Bit
 
     //> Tx FIFO status: something is queued for the host.  REGISTERED
     //> (+1 clock stale -- see UsbByteStream's tx_nonempty_r): one
@@ -848,55 +779,24 @@ pub mod Serial {
     //> registered accept/reject).
     incoming rx_room : Bit
 
-    //> The token decode's registered facts (see endpoint::Ep0).
-    incoming tok_match_r : Bit
-    incoming tok_pid_r : usb_types::Pid
-    incoming tok_endp_r : Word[4]
-    incoming tok_edge_r : Bit
-
-    // ---- token self-claims ----------------------------------------------
-    //> EP1's endpoint number; stage 2 of the decode: the claims, 1-clock
-    //> pulses (one per token), matched against the registered facts.
-    wire ep_num : Word[4] {
-        it := 1w4
-    }
-    // ---- stage 2: the claims (1-clock pulses, one per token) --------------
-    wire tk_in_i : Bit {
-        it := tok_edge_r && tok_match_r && (tok_pid_r == #In) && (tok_endp_r == ep_num)
-    }
-    wire tk_out_i : Bit {
-        it := tok_edge_r && tok_match_r && (tok_pid_r == #Out) && (tok_endp_r == ep_num)
-    }
-    reg tk_in_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tk_in_i
+    //> Endpoint 1's connection to the core (usb_router::EpRouter).
+    //> Bulk-IN payloads stream from the snapshot (tx::UsbSnapshotLoader,
+    //> loaded on snap_load).
+    client socket port of usb_types::EpPort {
+        // an OUT to EP1 is armed: accept the data packet that follows
+        it.dt_want  := ser_busy
+        // our IN packet is in flight (see SerialInData)
+        it.ack_wait := indata.ser_ack_wait
+        it.resp     := if {
+            when resp_req => @Valid(${pid=resp_pid, len=resp_len})
+            else          => @Invalid()
         }
     }
-    reg tk_out_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tk_out_i
-        }
-    }
+    // A bulk endpoint has no control stage, and only accepts data it
+    // armed for (dt_want), so neither fact matters here.
+    unused port.tk_setup
+    unused port.last_out
 
-    // ---- the data record off the lane ------------------------------------
-    //> The @Data variant decoded (defaults read nowhere: every consumer
-    //> is gated by dt_valid, the arbiter's accept grant).
-    wire dat : usb_types::DataRec {
-        it := match pkt {
-            with @Valid(@Data(d)) => d
-            else => ${pid=#Data0, len=0w7, crc_ok=false}
-        }
-    }
-
-    // ---- endpoint policy: DATA want + ACK matching ------------------------
-    //> EP1 would accept the incoming data packet (an OUT to EP1 is armed).
-    outgoing ser_dt_want : Bit {
-        it := ser_busy
-    }
 
     // ---- out/in data stages -------------------------------------------
     //> The bulk-OUT accept/reject decision (endpoint::SerialOutData)
@@ -910,8 +810,8 @@ pub mod Serial {
         it.bus_reset    := bus_reset
         it.set_cfg      := set_cfg
         it.ser_busy     := ser_busy
-        it.dt_valid     := dt_valid
-        it.dat          := dat
+        it.dt_valid     := port.dt_take
+        it.dat          := port.dat
         it.rx_room      := rx_room
     }
     mod indata of SerialInData {
@@ -919,36 +819,34 @@ pub mod Serial {
         it.reset        := reset
         it.bus_reset    := bus_reset
         it.set_cfg      := set_cfg
-        it.tk_in        := tk_in_r
-        it.hs_ack       := hs_ack
+        it.tk_in        := port.tk_in
+        it.hs_ack       := port.hs_ack
         it.tx_nonempty  := tx_nonempty
         it.txfifo_count := txfifo_count
     }
 
     // ---- response registers -----------------------------------------------
-    //> 1-clock pulse: launch this mod's response (the core's arbiter
-    //> latches resp_pid/resp_len/resp_fresh on it).
-    //> resp_req is default low, pulsed by each arm/accept/reject; the
-    //> params are held per-branch (the core's arbiter latches them on
-    //> the pulse).  The accept/reject branches take priority over the
-    //> token arm.
-    outgoing reg resp_req : Bit {
+    //> 1-clock response request (port.resp's tag).  resp_req is default
+    //> low, pulsed by each arm/accept/reject; the params are held
+    //> per-branch (the packetizer latches them on the pulse).  The
+    //> accept/reject branches take priority over the token arm.
+    reg resp_req : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset || set_cfg => false
             when outdata.dt_acc => true
             when outdata.dt_rej => true
-            when tk_in_r  => true
+            when port.tk_in  => true
             else => false
         }
     }
     //> Response PID: DATA0 / DATA1 / ACK / NAK.
-    outgoing reg resp_pid : usb_types::Pid {
+    reg resp_pid : usb_types::Pid {
         initial it <= #Data0
         it <= if {
             when outdata.dt_acc => #Ack
             when outdata.dt_rej => #Nak
-            when tk_in_r if {
+            when port.tk_in if {
                 // retransmit the unacknowledged packet, same pid
                 when indata.ser_ack_wait   => mux(indata.tog_tx, #Data1, #Data0)
                 // arm a new packet from the tx FIFO
@@ -959,15 +857,14 @@ pub mod Serial {
             else => it
         }
     }
-    //> Response byte count.
-    //> Held response length: the pending packet's pkt_len on a
+    //> Response byte count: the pending packet's pkt_len on a
     //> retransmit, the tx FIFO count on a fresh arm, 0 for ACK/NAK.
-    outgoing reg resp_len : Word[7] {
+    reg resp_len : Word[7] {
         initial it <= 0w7
         it <= if {
             when outdata.dt_acc => 0w7
             when outdata.dt_rej => 0w7
-            when tk_in_r if {
+            when port.tk_in if {
                 when indata.ser_ack_wait   => indata.pkt_len
                 when tx_nonempty => indata.load_len
                 else => 0w7
@@ -975,15 +872,31 @@ pub mod Serial {
             else => it
         }
     }
-    //> 1-clock pulse alongside resp_req: a NEW packet was armed (vs a
-    //> retransmit of the pending snapshot) -- the core starts the
-    //> snapshot load on it.  Only meaningful alongside resp_req.
-    outgoing reg resp_fresh : Bit {
+    //> Alongside resp_req: a NEW packet was armed (vs a retransmit of
+    //> the pending snapshot).
+    reg resp_fresh : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset || set_cfg => false
             when indata.arm_new => true
             else => false
+        }
+    }
+    //> 1-clock pulse: a fresh IN packet of this many bytes was armed;
+    //> snapshot them off the tx FIFO head (tx::UsbSnapshotLoader).
+    outgoing snap_load : Valid[Word[7]] {
+        it := if {
+            when resp_req && resp_fresh => @Valid(resp_len)
+            else                        => @Invalid()
+        }
+    }
+    //> 1-clock pulse, with the ACK response: the OUT packet was accepted
+    //> (mem::UsbByteStream moves its payload into the rx FIFO).
+    outgoing reg accept : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset || set_cfg => false
+            else => outdata.dt_acc
         }
     }
     //> An OUT data packet is expected.  Cleared at the data packet's
@@ -993,16 +906,10 @@ pub mod Serial {
         initial it <= false
         it <= if {
             when reset || bus_reset || set_cfg => false
-            when it && dt_valid => false
-            when tk_out_r => true
+            when it && port.dt_take => false
+            when port.tk_out => true
             else => it
         }
-    }
-
-    //> Forwarded from endpoint::SerialInData: our data packet is in
-    //> flight -- the arbiter routes the ACK here while it holds.
-    outgoing ser_ack_wait : Bit {
-        it := indata.ser_ack_wait
     }
 
     // The data record's len field is unread here: the rx push
@@ -1167,6 +1074,37 @@ mod SerialInData {
             when hs_ack && it => false
             when arm_new_i => true
             else => it
+        }
+    }
+}
+
+//> `NakEndpoint` -- an endpoint that exists (it is in the
+//> configuration descriptor) but never has data: every IN or OUT token
+//> addressed to it is answered with NAK.  EP2, the CDC notification
+//> endpoint, is one.
+pub mod NakEndpoint {
+    incoming clock : Clock
+    incoming reset : Bit
+
+    client socket port of usb_types::EpPort {
+        it.dt_want  := false
+        it.ack_wait := false
+        it.resp     := if {
+            when nak_req => @Valid(${pid=#Nak, len=0w7})
+            else         => @Invalid()
+        }
+    }
+    unused port.tk_setup
+    unused port.last_out
+    unused port.dat
+    unused port.dt_take
+    unused port.hs_ack
+
+    reg nak_req : Bit {
+        initial it <= false
+        it <= if {
+            when reset => false
+            else => port.tk_in || port.tk_out
         }
     }
 }

@@ -2,11 +2,10 @@ import crc
 import ice40
 import phy
 import usb_types
-// The USB transmit path: TxPacket (the single serialization engine),
-// UsbArbiter (who owns the packetizer) and UsbSnapshotLoader (freezes
-// the serial endpoint's response for retransmit-safe transmission).
-// Who an incoming ACK belongs to is decided on the receive side, by
-// usb::UsbDataArbiter.
+// The USB transmit path: TxPacket (the single serialization engine)
+// and UsbSnapshotLoader (freezes the serial endpoint's response for
+// retransmit-safe transmission).  Which endpoint owns the packetizer
+// is decided by usb_router::EpRouter.
 
 //> `TxPacket` is the single serialization engine for all outbound
 //> traffic: it emits the PID (with its complement), streams payload
@@ -197,77 +196,18 @@ pub mod TxPacket {
     }
 }
 
-//> `UsbArbiter` prevents transmit contention by letting exactly one
-//> pending responder (EP0 reply, serial endpoint reply, or an EP2 NAK)
-//> own the shared packetizer at a time, releasing ownership only when
-//> the transmission finishes.
-pub mod UsbArbiter {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming ep0_req : Bit
-    incoming ep0_pid : usb_types::Pid
-    incoming ep0_len : Word[7]
-    incoming ser_req : Bit
-    incoming ser_pid : usb_types::Pid
-    incoming ser_len : Word[7]
-    incoming ep2_tk_in : Bit
-    incoming ep2_tk_out : Bit
-    incoming tx_done : Bit
-
-    reg ep2_nak_req : Bit {
-        initial it <= false
-        it <= if {
-            when reset => false
-            else => ep2_tk_in || ep2_tk_out
-        }
-    }
-
-    wire resp_pend : Bit {
-        it := ep0_req || ser_req || ep2_nak_req
-    }
-    outgoing reg tx_owner : usb_types::TxOwner {
-        initial it <= #None
-        it <= if {
-            when reset => #None
-            when resp_pend if {
-                when ep0_req => #Ep0
-                when ser_req => #Serial
-                else         => #Ep2Nak
-            }
-            when tx_done => #None
-            else => it
-        }
-    }
-    outgoing tx_start : Valid[usb_types::TxRec] dependson ep0_req, ep0_pid, ep0_len, ser_req, ser_pid, ser_len {
-        it := if {
-            when resp_pend => @Valid(${
-                pid=if {
-                    when ep0_req=> ep0_pid
-                    when ser_req=> ser_pid
-                    else=> #Nak
-                },
-                len = if {
-                    when ep0_req => ep0_len
-                    when ser_req => ser_len
-                    else         => 0w7
-                },
-            })
-            else => @Invalid()
-        }
-    }
-}
-
 //> `SnapRam` provides a dual-port snapshot buffer so captured data can be
 //> written by the capture path while the read side fetches it independently;
 //> write is confined to the lower half of the block so reads from the
 //> rest of the RAM never collide with capture data.
+@unsafe_clocks
 pub mod SnapRam {
     incoming clock : Clock
-    incoming we : Bit
-    incoming wa : Word[7]
-    incoming wd : Word[8]
-    incoming ra : Word[7]
-    outgoing rd : Word[8]
+    incoming we : Bit on clock
+    incoming wa : Word[7] on clock
+    incoming wd : Word[8] on clock
+    incoming ra : Word[7] on clock
+    outgoing rd : Word[8] on clock
 
     mod ram of ice40::SbRam40_4k {
         it.RCLK  := clock
@@ -285,34 +225,41 @@ pub mod SnapRam {
 }
 
 //> `UsbSnapshotLoader` freezes a serial-EP response into a tiny snapshot
-//> RAM at tx_start time so the packet transmitter can fetch bytes at its
-//> own pace without contending with the live FIFO head, which would
-//> otherwise move (or empty) mid-packet.
+//> RAM when the response is armed, so the packet transmitter can fetch
+//> bytes at its own pace without contending with the live FIFO head,
+//> which would otherwise move (or empty) mid-packet.  An unacknowledged
+//> packet is retransmitted from the same snapshot.
 pub mod UsbSnapshotLoader {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
-    incoming tx_start : Valid[usb_types::TxRec]
-    incoming ser_req : Bit
-    incoming ser_fresh : Bit
+    //> 1-clock pulse: snapshot this many bytes off the FIFO head
+    //> (endpoint::Serial's snap_load).
+    incoming load : Valid[Word[7]]
+    //> The tx FIFO head (popped by load_run).
     incoming fifo_head : Word[8]
-    incoming rd_addr : Word[7]
 
-    wire tx_start_valid : Bit {
-        it := match tx_start {
-            with @Valid(?) => true
-            with @Invalid()       => false
-        }
-    }
-    wire tx_len : Word[7] {
-        it := match tx_start {
-            with @Valid(rec) => rec->len
-            with @Invalid()  => 0w7
-        }
+    //> The snapshot's bytes (two registered stages: the fetch address,
+    //> the RAM read).
+    server socket fetch of usb_types::FetchRequest {
+        it.data := snapram.rd
     }
 
     wire arm_fresh : Bit {
-        it := tx_start_valid && ser_req && ser_fresh
+        it := match load {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+    wire tx_len : Word[7] {
+        it := match load {
+            with @Valid(n)  => n
+            with @Invalid() => 0w7
+        }
+    }
+    reg rd_addr : Word[7] {
+        initial it <= 0w7
+        it <= fetch.addr
     }
     outgoing reg load_run : Bit {
         initial it <= false
@@ -347,8 +294,5 @@ pub mod UsbSnapshotLoader {
         it.wa    := li
         it.wd    := fifo_head
         it.ra    := rd_addr
-    }
-    outgoing snap_rd : Word[8] {
-        it := snapram.rd
     }
 }

@@ -4,112 +4,13 @@ import phy
 import rx
 import tx
 import usb_descriptors
+import usb_router
 import usb_types
 
-//> `UsbDataArbiter` resolves the one shared-resource decision left in the
-//> receive path: who ACCEPTS an incoming DATA packet.  Endpoints claim
-//> their own tokens off the broadcast lane and state their appetite via
-//> ep0_dt_want / ser_dt_want; this mod only arbitrates contention
-//> (EP0 wins), so adding an endpoint needs no edit here unless it
-//> contends for the shared DATA accept.  The EP2 stub's token claims are
-//> also fanned out here to the tx arbiter's NAK engine.
-mod UsbDataArbiter {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming pkt : Valid[usb_types::RxPacketInfo]
-    incoming ep0_dt_want : Bit
-    incoming ser_dt_want : Bit
-    incoming ep0_wait_ack : Bit
-    incoming ser_ack_wait : Bit
-    //> The shared token decode's registered facts (see rx::RxPacketCore).
-    incoming tok_match_r : Bit
-    incoming tok_pid_r : usb_types::Pid
-    incoming tok_endp_r : Word[4]
-    incoming tok_edge_r : Bit
-
-    // ---- the broadcast lane, decoded ---------------------------------------
-    wire dat_valid : Bit {
-        it := match pkt {
-            with @Valid(@Data(?)) => true
-            else                  => false
-        }
-    }
-    reg dat_valid_r : Bit {
-        initial it <= false
-        it <= dat_valid
-    }
-    // ---- registered decode stage -------------------------------------------
-    //> The union decode (variant tag) gets its own cycle; the grants below
-    //> must not carry it.  The token facts arrive pre-decoded and
-    //> registered from rx::RxPacketCore.
-    reg dat_edge_r : Bit {
-        initial it <= false
-        it <= dat_valid && !dat_valid_r
-    }
-
-    // ---- DATA accept arbitration -------------------------------------------
-    //> 1-clock grants: the endpoints' accept logic is registered, so a
-    //> grant must not outlive the packet.  EP0's appetite wins over the
-    //> serial endpoint's.
-    outgoing reg ep0_dt_take : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => ep0_dt_want && dat_edge_r
-        }
-    }
-    outgoing reg ser_dt_take : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => ser_dt_want && !ep0_dt_want && dat_edge_r
-        }
-    }
-
-    // ---- ACK routing ---------------------------------------------------------
-    //> EP0's wait wins over the serial endpoint's.  ACK routing lives on
-    //> the RX side with the endpoints, not as a tx-side ownership
-    //> signal into them (timing: see DECISIONS.md#d02).
-    wire hs_is_ack : Bit {
-        it := match pkt {
-            with @Valid(@Handshake(h)) => h->pid == #Ack
-            else                       => false
-        }
-    }
-    reg hs_ack_r : Bit {
-        initial it <= false
-        it <= hs_is_ack
-    }
-    outgoing hs_to_ep0 : Bit dependson ep0_wait_ack {
-        it := hs_ack_r && ep0_wait_ack
-    }
-    outgoing hs_to_serial : Bit dependson ep0_wait_ack, ser_ack_wait {
-        it := hs_ack_r && !ep0_wait_ack && ser_ack_wait
-    }
-
-    // ---- EP2 stub claims -----------------------------------------------------
-    outgoing reg ep2_tk_in : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tok_edge_r && tok_match_r && (tok_pid_r == #In) && (tok_endp_r == 2w4)
-        }
-    }
-    outgoing reg ep2_tk_out : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tok_edge_r && tok_match_r && (tok_pid_r == #Out) && (tok_endp_r == 2w4)
-        }
-    }
-}
-
-//> `UsbUart` is the composition root of the USB device, tying the PHY,
-//> packet engines, data arbiter, tx arbiter, descriptor server and the
-//> ep0/serial endpoints to the byte pipes; it also arbitrates the shared
-//> tx byte source (descriptor server vs. snapshot RAM) and re-arms data
-//> toggles on SET_CONFIGURATION per USB 2.0 §9.1.1.5.
+//> `UsbUart` is the composition root of the USB device: wiring only.
+//> The PHY and packet engines feed usb_router::EpRouter, which connects
+//> the three endpoints (EP0 control + descriptor store, EP1 bulk + its
+//> data plane, EP2 always-NAK) to the bus.
 mod UsbUart {
     incoming clock : Clock
     incoming reset : Bit
@@ -118,6 +19,7 @@ mod UsbUart {
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]
 
+    // ---- bus side: PHY and packet engines ----------------------------------
     mod usbphy of phy::Phy {
         it.clock := clock
         it.reset := reset
@@ -129,8 +31,8 @@ mod UsbUart {
     mod txpacket of tx::TxPacket {
         it.clock    := clock
         it.reset    := reset
-        it.tx_start   := arbiter.tx_start
-        it.fetch.data := tx_byte
+        it.tx_start := router.tx_start
+        it.fetch    :=: router.fetch
     }
 
     mod rxpacket of rx::RxPacketCore {
@@ -142,121 +44,70 @@ mod UsbUart {
         it.dev_addr   := ep0.dev_addr
     }
 
-    mod ep0 of endpoint::Ep0 {
-        it.clock       := clock
-        it.reset       := reset
-        it.bus_reset   := usbphy.bus_reset
-        it.pkt         := rxpacket.pkt
-        it.dt_valid    := datarbiter.ep0_dt_take
-        it.dt_head     := rxpacket.dt_head
-        it.hs_ack      := datarbiter.hs_to_ep0
-        it.tok_match_r := rxpacket.tok_match_r
-        it.tok_pid_r   := rxpacket.tok_pid_r
-        it.tok_endp_r  := rxpacket.tok_endp_r
-        it.tok_edge_r  := rxpacket.tok_edge_r
+    mod router of usb_router::EpRouter {
+        it.clock     := clock
+        it.reset     := reset
+        it.bus_reset := usbphy.bus_reset
+        it.pkt       := rxpacket.pkt
+        it.tok       := rxpacket.tok
+        it.dat       := rxpacket.dat
+        it.tx_done   := txpacket.done
     }
 
+    // ---- EP0: control ------------------------------------------------------
+    mod ep0 of endpoint::Ep0 {
+        it.clock     := clock
+        it.reset     := reset
+        it.bus_reset := usbphy.bus_reset
+        it.dt_head   := rxpacket.dt_head
+        it.port      :=: router.ep0
+    }
+
+    mod descriptors of usb_descriptors::DescriptorServer {
+        it.clock := clock
+        it.reset := reset
+        ep0.desc :=: it.ep0
+        router.ep0_payload :=: it.fetch
+    }
+
+    // ---- EP1: bulk (the byte pipes) ----------------------------------------
     mod serial of endpoint::Serial {
         it.clock        := clock
         it.reset        := reset
         it.bus_reset    := usbphy.bus_reset
-        it.set_cfg      := cfg_strobe
-        it.pkt          := rxpacket.pkt
-        it.dt_valid     := datarbiter.ser_dt_take
-        it.hs_ack       := datarbiter.hs_to_serial
-        it.tok_match_r  := rxpacket.tok_match_r
-        it.tok_pid_r    := rxpacket.tok_pid_r
-        it.tok_endp_r   := rxpacket.tok_endp_r
-        it.tok_edge_r   := rxpacket.tok_edge_r
+        it.set_cfg      := ep0.set_cfg
+        it.port         :=: router.ep1
         it.tx_nonempty  := bytestream.tx_nonempty
         it.txfifo_count := bytestream.tx_count
         it.rx_room      := bytestream.rx_room_ok
-    }
-
-    mod datarbiter of UsbDataArbiter {
-        it.clock        := clock
-        it.reset        := reset
-        it.bus_reset    := usbphy.bus_reset
-        it.pkt          := rxpacket.pkt
-        it.tok_match_r  := rxpacket.tok_match_r
-        it.tok_pid_r    := rxpacket.tok_pid_r
-        it.tok_endp_r   := rxpacket.tok_endp_r
-        it.tok_edge_r   := rxpacket.tok_edge_r
-        it.ep0_dt_want  := ep0.ep0_dt_want
-        it.ser_dt_want  := serial.ser_dt_want
-        it.ep0_wait_ack := ep0.ep0_wait_ack
-        it.ser_ack_wait := serial.ser_ack_wait
-    }
-
-    mod arbiter of tx::UsbArbiter {
-        it.clock      := clock
-        it.reset      := reset
-        it.ep0_req    := ep0.resp_req
-        it.ep0_pid    := ep0.resp_pid
-        it.ep0_len    := ep0.resp_len
-        it.ser_req    := serial.resp_req
-        it.ser_pid    := serial.resp_pid
-        it.ser_len    := serial.resp_len
-        it.ep2_tk_in  := datarbiter.ep2_tk_in
-        it.ep2_tk_out := datarbiter.ep2_tk_out
-        it.tx_done    := txpacket.done
     }
 
     mod loader of tx::UsbSnapshotLoader {
         it.clock     := clock
         it.reset     := reset
         it.bus_reset := usbphy.bus_reset
-        it.tx_start  := arbiter.tx_start
-        it.ser_req   := serial.resp_req
-        it.ser_fresh := serial.resp_fresh
+        it.load      := serial.snap_load
         it.fifo_head := bytestream.tx_head
-        it.rd_addr   := byte_rd_addr
+        router.ep1_payload :=: it.fetch
     }
 
     mod bytestream of mem::UsbByteStream {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
-        it.ser_accept := ser_accept
-        it.pkt        := rxpacket.pkt
+        it.ser_accept := serial.accept
+        it.dat        := rxpacket.dat
         it.dt_rd_data := rxpacket.dt_rd_data
         it.tx_pop     := loader.load_run
         rx :=: it.rx
         tx :=: it.tx
     }
 
-    wire ser_accept : Bit {
-        it := serial.resp_req && (serial.resp_pid == #Ack)
-    }
-
-    //> SET_CONFIGURATION completed -> reset the bulk data toggles
-    //> (USB 2.0 §9.1.1.5).
-    reg configured_d : Bit {
-        initial it <= false
-        it <= if {
-            when reset => false
-            else => ep0.configured
-        }
-    }
-    wire cfg_strobe  : Bit {
-        it := ep0.configured ^^ configured_d
-    }
-
-    reg byte_rd_addr : Word[7] {
-        initial it <= 0w7
-        it <= txpacket.fetch.addr
-    }
-    mod descriptors of usb_descriptors::DescriptorServer {
-        it.clock      := clock
-        it.reset      := reset
-        ep0.desc      :=: it.ep0
-        it.fetch.addr := txpacket.fetch.addr
-    }
-    wire tx_byte : Word[8] {
-        it := if {
-            when arbiter.tx_owner == #Serial => loader.snap_rd
-            else => descriptors.fetch.data
-        }
+    // ---- EP2: CDC notification (never has data) -----------------------------
+    mod ep2 of endpoint::NakEndpoint {
+        it.clock := clock
+        it.reset := reset
+        it.port  :=: router.ep2
     }
 }
 

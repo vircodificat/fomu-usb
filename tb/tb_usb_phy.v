@@ -48,8 +48,13 @@ module tb_usb_phy;
     // addr[16:10], endp[20:17], frame[31:21]; data crc_ok[16],
     // len[15:9].
     wire [31:0] pkt;
-    wire tok_match_r, tok_edge_r;
-    wire [3:0] tok_pid_r, tok_endp_r;
+    // The registered token facts, usb_types::TokenFacts packed as
+    // {endp[9:6], pid[5:2], ours[1], edge[0]}.
+    wire [9:0] tok;
+    wire tok_edge_r        = tok[0];
+    wire tok_match_r       = tok[1];
+    wire [3:0] tok_pid_r   = tok[5:2];
+    wire [3:0] tok_endp_r  = tok[9:6];
     wire [6:0] dev_addr = 7'd3;    // matches the T1 SETUP token's addr
     // rx packet payload capture (off-fabric interface): flopped head
     // window + payload RAM read port; the TB drives the read address
@@ -63,8 +68,7 @@ module tb_usb_phy;
         .dt_rd_addr(dt_rd_addr), .dev_addr(dev_addr),
         .\rx.event (rx_out), .\rx.error (rx_perr),
         .pkt(pkt),
-        .tok_match_r(tok_match_r), .tok_edge_r(tok_edge_r),
-        .tok_pid_r(tok_pid_r), .tok_endp_r(tok_endp_r),
+        .tok(tok), .dat(),
         // the head bytes are also exported one-by-one; dt_head carries
         // the same bytes concatenated, so these are left unconnected
         .head0(), .head1(), .head2(), .head3(),

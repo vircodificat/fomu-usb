@@ -1,0 +1,265 @@
+//! The endpoint router: the one place that knows which endpoints exist.
+//! Every endpoint plugs into EpRouter through a usb_types::EpPort; the
+//! router claims tokens for it, grants it data packets and ACKs, and
+//! arbitrates its responses onto the single packetizer.
+
+import usb_types
+
+//> Which endpoint owns the packetizer (the transmission in flight).
+enum type TxOwner {
+    None = 0w2
+    Ep0  = 1w2
+    Ep1  = 2w2
+    Ep2  = 3w2
+}
+
+//> `TokenClaim` matches the registered token facts against one
+//> endpoint number and registers the claims (1-clock pulses, one per
+//> token).  The registration is a pipeline stage the 48 MHz enable
+//> cones downstream rely on.
+mod TokenClaim {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming bus_reset : Bit
+    incoming tok : usb_types::TokenFacts
+    //> This endpoint's number (a constant).
+    incoming endp : Word[4]
+
+    wire mine : Bit {
+        it := tok->edge && tok->ours && (tok->endp == endp)
+    }
+    outgoing reg tk_in : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => mine && (tok->pid == #In)
+        }
+    }
+    outgoing reg tk_out : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => mine && (tok->pid == #Out)
+        }
+    }
+    outgoing reg tk_setup : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => mine && (tok->pid == #Setup)
+        }
+    }
+    //> The device's most recent token was an OUT to this endpoint.
+    outgoing reg last_out : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when tok->ours => (tok->pid == #Out) && (tok->endp == endp)
+            else => it
+        }
+    }
+}
+
+//> `EpRouter` connects the three endpoints (EP0 control, EP1 bulk,
+//> EP2 interrupt) to the packet engines.  Receive side: token claims,
+//> the DATA-accept grant (EP0 > EP1 > EP2 on contention) and ACK
+//> routing (to the endpoint waiting for one, same priority).  Transmit
+//> side: exactly one pending response owns the packetizer until the
+//> transmission finishes, and the packetizer's payload fetch is served
+//> by the owner.
+pub mod EpRouter {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming bus_reset : Bit
+    //> The decoded-packet lane and its token facts (rx::RxPacketCore).
+    incoming pkt : Valid[usb_types::RxPacketInfo]
+    incoming tok : usb_types::TokenFacts
+    incoming dat : usb_types::DataRec
+    //> 1-clock pulse: the packet in flight has left the wire.
+    incoming tx_done : Bit
+
+    server socket ep0 of usb_types::EpPort
+        where it.hs_ack dependson ep0.ack_wait
+        where it.dat dependson dat
+    {
+        it.tk_in      := claim0.tk_in
+        it.tk_out     := claim0.tk_out
+        it.tk_setup   := claim0.tk_setup
+        it.last_out   := claim0.last_out
+        it.dat        := dat
+        it.dt_take    := dt_take0
+        it.hs_ack     := hs_ack_r && it.ack_wait
+    }
+    server socket ep1 of usb_types::EpPort
+        where it.hs_ack dependson ep0.ack_wait, ep1.ack_wait
+        where it.dat dependson dat
+    {
+        it.tk_in      := claim1.tk_in
+        it.tk_out     := claim1.tk_out
+        it.tk_setup   := claim1.tk_setup
+        it.last_out   := claim1.last_out
+        it.dat        := dat
+        it.dt_take    := dt_take1
+        it.hs_ack     := hs_ack_r && !ep0.ack_wait && it.ack_wait
+    }
+    server socket ep2 of usb_types::EpPort
+        where it.hs_ack dependson ep0.ack_wait, ep1.ack_wait, ep2.ack_wait
+        where it.dat dependson dat
+    {
+        it.tk_in      := claim2.tk_in
+        it.tk_out     := claim2.tk_out
+        it.tk_setup   := claim2.tk_setup
+        it.last_out   := claim2.last_out
+        it.dat        := dat
+        it.dt_take    := dt_take2
+        it.hs_ack     := hs_ack_r && !ep0.ack_wait && !ep1.ack_wait && it.ack_wait
+    }
+
+    // ---- receive side: token claims --------------------------------------
+    mod claim0 of TokenClaim {
+        it.clock     := clock
+        it.reset     := reset
+        it.bus_reset := bus_reset
+        it.tok       := tok
+        it.endp      := 0w4
+    }
+    mod claim1 of TokenClaim {
+        it.clock     := clock
+        it.reset     := reset
+        it.bus_reset := bus_reset
+        it.tok       := tok
+        it.endp      := 1w4
+    }
+    mod claim2 of TokenClaim {
+        it.clock     := clock
+        it.reset     := reset
+        it.bus_reset := bus_reset
+        it.tok       := tok
+        it.endp      := 2w4
+    }
+
+    // ---- receive side: the DATA-accept grant -----------------------------
+    //> The lane's variant decode gets its own cycle; the grants must not
+    //> carry it.
+    wire dat_valid : Bit {
+        it := match pkt {
+            with @Valid(@Data(?)) => true
+            else                  => false
+        }
+    }
+    reg dat_valid_r : Bit {
+        initial it <= false
+        it <= dat_valid
+    }
+    reg dat_edge_r : Bit {
+        initial it <= false
+        it <= dat_valid && !dat_valid_r
+    }
+    //> 1-clock grants: the endpoints' accept logic is registered, so a
+    //> grant must not outlive the packet.
+    reg dt_take0 : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => ep0.dt_want && dat_edge_r
+        }
+    }
+    reg dt_take1 : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => ep1.dt_want && !ep0.dt_want && dat_edge_r
+        }
+    }
+    reg dt_take2 : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => ep2.dt_want && !ep1.dt_want && !ep0.dt_want && dat_edge_r
+        }
+    }
+
+    // ---- receive side: ACK routing -----------------------------------------
+    //> ACK routing lives on the RX side with the endpoints (timing: see
+    //> DECISIONS.md#d02).
+    wire hs_is_ack : Bit {
+        it := match pkt {
+            with @Valid(@Handshake(h)) => h->pid == #Ack
+            else                       => false
+        }
+    }
+    reg hs_ack_r : Bit {
+        initial it <= false
+        it <= hs_is_ack
+    }
+
+    // ---- transmit side: response arbitration -------------------------------
+    wire req0 : Bit {
+        it := match ep0.resp {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+    wire req1 : Bit {
+        it := match ep1.resp {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+    wire req2 : Bit {
+        it := match ep2.resp {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+    wire resp_pend : Bit {
+        it := req0 || req1 || req2
+    }
+    reg tx_owner : TxOwner {
+        initial it <= #None
+        it <= if {
+            when reset => #None
+            when resp_pend if {
+                when req0 => #Ep0
+                when req1 => #Ep1
+                else      => #Ep2
+            }
+            when tx_done => #None
+            else => it
+        }
+    }
+    //> The winning response: EP0 > EP1 > EP2.  Responses answer tokens,
+    //> one token at a time, so in practice they never coincide.
+    outgoing tx_start : Valid[usb_types::TxRec] {
+        it := if {
+            when req0 => ep0.resp
+            when req1 => ep1.resp
+            else      => ep2.resp
+        }
+    }
+
+    // ---- transmit side: the payload ----------------------------------------
+    //> The packetizer's payload fetch, served by the owning endpoint's
+    //> payload source.
+    server socket fetch of usb_types::FetchRequest
+        where it.data dependson ep0_payload.data, ep1_payload.data
+    {
+        it.data := match tx_owner {
+            with #Ep1 => ep1_payload.data
+            else      => ep0_payload.data
+        }
+    }
+    //> EP0's payload source (usb_descriptors::DescriptorServer).
+    client socket ep0_payload of usb_types::FetchRequest
+        where it.addr dependson fetch.addr
+    {
+        it.addr := fetch.addr
+    }
+    //> EP1's payload source (tx::UsbSnapshotLoader).  EP2 never sends a
+    //> payload.
+    client socket ep1_payload of usb_types::FetchRequest
+        where it.addr dependson fetch.addr
+    {
+        it.addr := fetch.addr
+    }
+}

@@ -306,27 +306,31 @@ pub mod RxPacketCore {
         it.ra    := dt_rd_addr
     }
 
-    //> The token record decoded (defaults read nowhere: every consumer of
-    //> the registered facts is gated by tok_match_r / tok_edge_r).
-    wire pkt_tok : usb_types::TokenRec {
+    // ---- the one decoded-packet lane -------------------------------------
+    //> The lane's token record: the SOF merge below and the registered
+    //> token facts read it.  Not a token: an inert SOF record (every
+    //> consumer is gated by the variant).
+    wire tok_rec : usb_types::TokenRec {
         it := match pkt {
             with @Valid(@Token(t)) => t
             else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
+        }
+    }
+    //> The lane's data record, decoded once for every consumer.  Not a
+    //> data packet: an inert record (every consumer is gated by the
+    //> router's dt_take grant).
+    outgoing dat : usb_types::DataRec {
+        it := match pkt {
+            with @Valid(@Data(d)) => d
+            else => ${pid=#Data0, len=0w7, crc_ok=false}
         }
     }
 
-    // ---- the one decoded-packet lane -------------------------------------
-    //> The three record latches collapsed into one Valid register of the
-    //> union type: @Valid from the packet's EOP (only one capture-enable
-    //> fires per packet), cleared at the next SOP.  The SOF merge of the
-    //> token record's addr/endp/frame reads the lane's own held value
-    //> (the previous token-family record).
-    wire held_tok : usb_types::TokenRec {
-        it := match pkt {
-            with @Valid(@Token(t)) => t
-            else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
-        }
-    }
+    //> The decoded-packet lane: one Valid register of the union type,
+    //> @Valid from the packet's EOP (only one capture-enable fires per
+    //> packet), cleared at the next SOP.  The SOF merge of the token
+    //> record's addr/endp/frame reads the lane's own held value (the
+    //> previous token-family record).
     outgoing reg pkt : Valid[usb_types::RxPacketInfo] {
         initial it <= @Invalid()
         it <= if {
@@ -335,9 +339,9 @@ pub mod RxPacketCore {
             when eop && classifier.tok_cap => @Valid(@Token(${
                 pid=cast(pid_r[4..0]),
                 crc_ok=crc5_res_r,
-                addr=mux(classifier.sof_cap, held_tok->addr, tk_sh[7..0]),
-                endp=mux(classifier.sof_cap, held_tok->endp, tk_sh[11..7]),
-                frame=mux(classifier.sof_cap, tk_sh, held_tok->frame),
+                addr=mux(classifier.sof_cap, tok_rec->addr, tk_sh[7..0]),
+                endp=mux(classifier.sof_cap, tok_rec->endp, tk_sh[11..7]),
+                frame=mux(classifier.sof_cap, tk_sh, tok_rec->frame),
             }))
             when eop && classifier.hs_cap => @Valid(@Handshake(${
                 pid=cast(pid_r[4..0]),
@@ -362,25 +366,29 @@ pub mod RxPacketCore {
             else                   => false
         }
     }
-    outgoing reg tok_match_r : Bit {
+    reg tok_match_r : Bit {
         initial it <= false
-        it <= tok_valid && pkt_tok->crc_ok && (pkt_tok->addr == dev_addr)
+        it <= tok_valid && tok_rec->crc_ok && (tok_rec->addr == dev_addr)
     }
-    outgoing reg tok_pid_r : usb_types::Pid {
+    reg tok_pid_r : usb_types::Pid {
         initial it <= #Sof
-        it <= pkt_tok->pid
+        it <= tok_rec->pid
     }
-    outgoing reg tok_endp_r : Word[4] {
+    reg tok_endp_r : Word[4] {
         initial it <= 0w4
-        it <= pkt_tok->endp
+        it <= tok_rec->endp
     }
     reg tok_valid_r : Bit {
         initial it <= false
         it <= tok_valid
     }
-    outgoing reg tok_edge_r : Bit {
+    reg tok_edge_r : Bit {
         initial it <= false
         it <= tok_valid && !tok_valid_r
+    }
+    //> The token facts, bundled for usb_router::EpRouter.
+    outgoing tok : usb_types::TokenFacts {
+        it := ${edge=tok_edge_r, ours=tok_match_r, pid=tok_pid_r, endp=tok_endp_r}
     }
 
     // ---- data head window -------------------------------------------------

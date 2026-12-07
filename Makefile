@@ -40,7 +40,7 @@ EXT_SRVS := $(PADS_SV)
 # Core = everything a TB that doesn't drive the echo path can elaborate
 # without build/echo.sv; USB_BUILD adds echo/uart on top for the serial
 # TB and synth.
-USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/rx.sv build/tx.sv build/mem.sv build/usb.sv build/usb_descriptors.sv build/usb_desc_table.sv build/phy.sv build/nrzi.sv build/bitstuffing.sv
+USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/rx.sv build/tx.sv build/mem.sv build/usb.sv build/usb_descriptors.sv build/usb_desc_table.sv build/usb_router.sv build/phy.sv build/nrzi.sv build/bitstuffing.sv
 USB_BUILD := $(USB_BUILD_CORE) build/board_por.sv build/board_pads.sv build/echo.sv build/uart.sv
 
 # Testbench sources.  tb/usb_host_bfm.v is an include file (tasks/macros
