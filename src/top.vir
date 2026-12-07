@@ -1,8 +1,8 @@
-import ice40
+import app_echo
 import board_pads
 import board_por
-import echo
-import usb
+import ice40
+import usb_core
 
 pub mod Top for ice40::Fomu {
     incoming clock : Clock
@@ -38,11 +38,11 @@ pub mod Top for ice40::Fomu {
     }
 
     // The USB core: everything between the byte stream and the
-    // pads, in Virdant (src/usb.vir).  Its pad-facing side is
+    // pads, in Virdant (src/usb_core.vir).  Its pad-facing side is
     // unidirectional wires (dp_rx/dn_rx in; dp_tx/dn_tx/output_enable
     // out) -- the only bidirectional nets in the design live inside
     // the UsbPads ext mod above.
-    mod usb_core of usb::UsbCore {
+    mod usb_core of usb_core::UsbCore {
         it.clock    := clock
         it.por_done := por.done
     }
@@ -50,7 +50,7 @@ pub mod Top for ice40::Fomu {
     //> The echo server: the byte-level consumer of the USB core.
     //> Bytes from the host are rendered onto the raw UART tx line;
     //> bytes read from the raw rx line go back to the host.
-    mod echo of echo::EchoServer {
+    mod echo of app_echo::EchoServer {
         it.clock := clock
 
         it.usb_rx         :=: usb_core.rx

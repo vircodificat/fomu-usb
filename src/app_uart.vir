@@ -1,5 +1,5 @@
 //> UART primitives: a 115200 8N1 transmitter and receiver for the 48 MHz
-//> clock.  EchoServer (src/echo.vir) instantiates both; the raw `txd`
+//> clock.  EchoServer (src/app_echo.vir) instantiates both; the raw `txd`
 //> and `rxd` lines are wired together at the top level (src/top.vir),
 //> so everything a receiver byte sees came from this same sender.
 //>
@@ -25,7 +25,7 @@
 //>
 //> - `clock`      : 48 MHz clock
 //> - `data`       : byte to transmit; must be valid on the `data_valid`
-//>                  cycle (echo.vir wires it to the FIFO head, which is
+//>                  cycle (app_echo.vir wires it to the FIFO head, which is
 //>                  stable then)
 //> - `data_valid` : 1-clk strobe.  Only sampled while `ready` is high:
 //>                  at that clock edge `data` is latched into the shift
@@ -47,7 +47,7 @@
 //>                  the next frame's samples begin)
 //> - `data_valid` : 1-clk pulse at the center of the stop bit, when the
 //>                  byte is complete; the consumer (the hold register
-//>                  in src/echo.vir) registers `data` on that same
+//>                  in src/app_echo.vir) registers `data` on that same
 //>                  edge.  The stop bit's level is not checked -- the
 //>                  Stop phase is a plain 417-cycle wait.
 //>

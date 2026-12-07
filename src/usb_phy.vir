@@ -2,9 +2,9 @@
 //! §7.1.8 NRZI, §7.1.9 bit stuffing, §7.1.10 SYNC, §7.1.13.2.1 EOP,
 //! §7.1.18.1 inter-packet delay, §8.1-8.4 packet framing / PID / CRC16.
 
+import usb_bitstuffing
+import usb_nrzi
 import usb_types
-import nrzi
-import bitstuffing
 
 pub mod Phy {
     //> 48 MHz clock: 4 clock cycles per USB FS bit.
@@ -68,7 +68,7 @@ pub union type RxEvent {
 }
 
 //> The RX packet/bit seam: the PHY receiver (RxPhy, the client)
-//> hands the packet assembler (rx::RxPacketCore, the server) the
+//> hands the packet assembler (usb_rx::RxPacketCore, the server) the
 //> decoded packet event stream plus the sticky per-packet error.
 //> Both channels flow PHY -> assembler; there is no backpressure
 //> (the wire does not wait).
@@ -81,7 +81,7 @@ pub socket RxBitStream {
     outgoing error : Bit
 }
 
-//> The TX packet/bit seam: the packet framer (tx::TxPacket, the
+//> The TX packet/bit seam: the packet framer (usb_tx::TxPacket, the
 //> client) feeds the serializer (TxPhy, the server) a raw-bit
 //> stream under a start/consume handshake.  The serializer is
 //> packet-blind: this socket is its whole view of the packet.
@@ -146,7 +146,7 @@ mod RxPhy {
     //> Raw D- pad sample. Asynchronous.
     incoming dn : Bit async
 
-    //> The packet/bit seam (see RxBitStream) toward rx::RxPacketCore:
+    //> The packet/bit seam (see RxBitStream) toward usb_rx::RxPacketCore:
     //> one @Valid payload per cycle-event -- #Bit for each unstuffed
     //> data bit (the destuffer's `out`; the @Valid tag doubles as the
     //> "bit is good this cycle" strobe), #Sop at the J->K edge from
@@ -252,7 +252,7 @@ mod RxPhy {
         }
     }
 
-    mod nrzi_decoder of nrzi::NrziDecoder {
+    mod nrzi_decoder of usb_nrzi::NrziDecoder {
         it.clock  := clock
         it.reset  := reset
         it.sample := sample
@@ -260,7 +260,7 @@ mod RxPhy {
         it.dn     := sync_dn.out
     }
 
-    mod destuffer of bitstuffing::BitDestuffer {
+    mod destuffer of usb_bitstuffing::BitDestuffer {
         it.clock := clock
         it.reset := reset
         it.inp   := nrzi_decoder.out
@@ -361,7 +361,7 @@ mod TxPhy {
     //> Synchronous reset (core reset from UsbCore).
     incoming reset : Bit
 
-    //> The packet/bit seam (see TxBitStream) from tx::TxPacket.
+    //> The packet/bit seam (see TxBitStream) from usb_tx::TxPacket.
     //> `ready` is high while the FSM is Idle.  `consume` pulses at
     //> the guard->data edge (the packet's first raw bit, the sync
     //> pattern's leading 0) and at the final clock of every
@@ -398,11 +398,11 @@ mod TxPhy {
     }
 
     //> The transmit-side bit stuffer: inserts the stuffed 0 after six
-    //> consecutive raw 1s (see bitstuffing::BitStuffer).  Its raw-bit input
+    //> consecutive raw 1s (see usb_bitstuffing::BitStuffer).  Its raw-bit input
     //> is the engine's `raw_bit` stream, so the run counting is
     //> gated by the same @Valid tag the engine's end-of-packet
     //> decision reads.
-    mod stuffer of bitstuffing::BitStuffer {
+    mod stuffer of usb_bitstuffing::BitStuffer {
         it.clock   := clock
         it.reset   := reset
         it.clear   := guard_last
@@ -417,7 +417,7 @@ mod TxPhy {
         }
     }
 
-    mod nrzi_encoder of nrzi::NrziEncoder {
+    mod nrzi_encoder of usb_nrzi::NrziEncoder {
         it.clock      := clock
         it.reset      := reset
         it.tick       := edge_guard_end || edge_raw_bit || edge_stuff_bit

@@ -2,7 +2,7 @@
 // Part of ~/projects/fomu-usb (see FOMU_UART_OVER_USB_PLANv2.md §7).
 // Hand-written Verilog-2005 for iverilog.
 //
-// Wires the BFM's pad driver straight into \phy::RxPhy + \rx::RxPacketCore,
+// Wires the BFM's pad driver straight into \usb_phy::RxPhy + \usb_rx::RxPacketCore,
 // and loops the core's usb_tx_phy output back onto the same nets (via a
 // tri-state driver, like the SB_IO would): BFM-sent packets must decode
 // with correct PID/addr/EP/bytes/CRC, and core-sent packets must be
@@ -25,7 +25,7 @@ module tb_usb_phy;
     // ------------------------------------------------------------------
     // core RX chain
     // ------------------------------------------------------------------
-    // RxPhy's `rx.event` is the packet event stream, Valid[phy::RxEvent],
+    // RxPhy's `rx.event` is the packet event stream, Valid[usb_phy::RxEvent],
     // packed as [5:0]: @Valid tag[1:0] (= 2'b10, same as the tk/dt
     // records), then the RxEvent payload [5:2] -- a 3-bit one-hot arm
     // tag (#Bit = 3'b001 / #Sop = 3'b010 / #Eop = 3'b100) with the
@@ -33,13 +33,13 @@ module tb_usb_phy;
     wire [5:0] rx_out;
     wire rx_perr, rx_breset;
     wire [3:0] rx_state;
-    \phy::RxPhy rxphy(
+    \usb_phy::RxPhy rxphy(
         .clock(clk), .reset(rst),
         .dp(usb_dp), .dn(usb_dn),
         .\rx.event (rx_out), .\rx.error (rx_perr),
         .state(rx_state), .bus_reset(rx_breset));
 
-    // The one decoded-packet lane: Valid[usb::RxPacketInfo], a LEVEL (one
+    // The one decoded-packet lane: Valid[usb_types::RxPacketInfo], a LEVEL (one
     // packet lifetime: @Valid from the packet's EOP, cleared at the next
     // SOP).  Packed as [31:0]: @Valid tag[1:0] (= 2'b10), union tag[4:2]
     // (one-hot: 001=Token / 010=Data / 100=Handshake), then pid[8:5].
@@ -63,7 +63,7 @@ module tb_usb_phy;
     wire [63:0] dt_head;
     wire [7:0]  dt_rd_data;
     reg  [5:0]  dt_rd_addr = 6'd0;
-    \rx::RxPacketCore rxpkt(
+    \usb_rx::RxPacketCore rxpkt(
         .clock(clk), .reset(rst), .bus_reset(rx_breset),
         .dt_rd_addr(dt_rd_addr), .dev_addr(dev_addr),
         .\rx.event (rx_out), .\rx.error (rx_perr),
@@ -111,20 +111,20 @@ module tb_usb_phy;
     // held high, the packer would re-arm a packet every time the
     // engine's FSM returns to Idle.
     wire [12:0] tx_rec = tx_start ? {tx_len, tx_pid, 2'b10} : 13'd1;
-    // The TX chain split, wired exactly as usb::UsbCore wires it:
+    // The TX chain split, wired exactly as usb_core::UsbCore wires it:
     // TxPacket (packet record + payload fetch -> raw bit stream) above
     // TxPhy (raw bit stream -> pad drive).  raw_bit is a Valid[Bit]
     // stream packed as [2:0]: tag[1:0] (@Valid = 2'b10), bit[2].
     wire        pack_start, pack_ready, tx_consume;
     wire [2:0]  pack_raw_bit;
-    \tx::TxPacket packer(
+    \usb_tx::TxPacket packer(
         .clock(clk), .reset(rst),
         .tx_start(tx_rec),
         .\tx.ready (pack_ready), .\tx.consume (tx_consume),
         .\tx.start (pack_start), .\tx.raw_bit (pack_raw_bit),
         .\tx.done (tx_done),
         .\fetch.addr (fetch_addr), .\fetch.data (tx_byte));
-    \phy::TxPhy txphy(
+    \usb_phy::TxPhy txphy(
         .clock(clk), .reset(rst),
         .\tx.start (pack_start), .\tx.raw_bit (pack_raw_bit),
         .\tx.ready (pack_ready), .\tx.consume (tx_consume),
@@ -332,7 +332,7 @@ module tb_usb_phy;
             check(s_dt_pid === 4'h3, "T3: dt_pid DATA0");
             check(s_dt_len === 7'd8, "T3: dt_len");
             check(s_dt_crc === 1'b1, "T3: dt_crc_ok");
-            // head window (flopped bytes 0..7 — what endpoint::Ep0 latches)
+            // head window (flopped bytes 0..7 — what usb_ep0::Ep0 latches)
             for (i = 0; i < 8; i = i + 1)
                 check(s_dt_head[8*i +: 8] === host.host_data_bytes[i],
                       "T3: payload head byte");

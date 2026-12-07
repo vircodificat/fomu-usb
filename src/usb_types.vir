@@ -16,7 +16,7 @@ pub socket UsbTxRx {
     incoming dn_rx : Bit
 }
 
-//> The packetizer's payload byte fetch (client: tx::TxPacket).  `addr` is
+//> The packetizer's payload byte fetch (client: usb_tx::TxPacket).  `addr` is
 //> the byte index within the packet in flight.  It changes 7 raw bits
 //> (at least 28 clocks) before the byte is loaded, so the server may
 //> answer `data` through a few registered stages.
@@ -88,7 +88,7 @@ pub struct type TxRec {
 }
 
 //> The registered facts of the most recent token on the decoded-packet
-//> lane (rx::RxPacketCore decodes them once; see DECISIONS.md#d01).
+//> lane (usb_rx::RxPacketCore decodes them once; see DECISIONS.md#d01).
 pub struct type TokenFacts {
     //> 1-clock pulse: a new token arrived.
     edge : Bit

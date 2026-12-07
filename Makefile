@@ -13,8 +13,8 @@ PANDOC   := pandoc
 
 # Verilator flags: --binary compiles TB + DUT into one executable,
 # --timing enables the event-driven TB constructs (# delays, @, wait).
-# -Wno-fatal: the TBs are Verilog-2005 width idioms iverilog tolerated;
-# keep them as warnings so they don't abort the build.
+# -Wno-fatal: the TBs use loose Verilog-2005 width idioms; keep them as
+# warnings so they don't abort the build.
 VFLAGS   := --binary --timing -Wno-fatal -CFLAGS -O2
 
 # Wiki sources and rendered output (see `make html`).
@@ -24,34 +24,23 @@ WIKI_CSS := wiki/style.css
 
 SHELL := /bin/bash
 
-# The one remaining ext body of the Virdant/Verilog split (src/usb.vir):
-# the SB_IO pad pair (the only `inout` in the design).  The POR and the
-# indexed memories (the two FIFOs and the descriptor ROM) are plain
-# Virdant mods now (usb::UsbPor; usb::TxFifo / usb::RxFifo / usb::DescRom
-# over the `memory` construct, DescRom's image in mem/desc_rom.hex); the
-# old ext/usb_uart.sv and ext/echo_fifo.sv are gone -- keep them out of
-# any compile or iverilog rejects the duplicate module.
+# The only hand-written Verilog: the SB_IO pad pair (the only `inout`).
 PADS_SV  := ext/usb_pads.sv
 EXT_SRVS := $(PADS_SV)
-# crc.sv / endpoint.sv / phy.sv / nrzi.sv / bitstuffing.sv come from
-# src/crc.vir / src/endpoint.vir / src/phy.vir / src/nrzi.vir /
-# src/bitstuffing.vir (see also the import lines at the top of
-# src/usb.vir and src/phy.vir).
-# Core = everything a TB that doesn't drive the echo path can elaborate
-# without build/echo.sv; USB_BUILD adds echo/uart on top for the serial
-# TB and synth.
-USB_BUILD_CORE := build/builtin.sv build/crc.sv build/endpoint.sv build/rx.sv build/tx.sv build/mem.sv build/usb.sv build/usb_descriptors.sv build/usb_desc_table.sv build/usb_router.sv build/phy.sv build/nrzi.sv build/bitstuffing.sv build/lib_bram.sv build/lib_fifo.sv
-USB_BUILD := $(USB_BUILD_CORE) build/board_por.sv build/board_pads.sv build/echo.sv build/uart.sv
+# Generated Verilog, grouped by the src/ filename prefixes.  Core = the
+# USB device (usb_*, cdc_*, lib_*), enough for the crc and phy TBs;
+# USB_BUILD adds the board and application code for the serial TB and
+# synth.
+# (usb_types holds no mods, so it emits no Verilog.)
+USB_BUILD_CORE := build/builtin.sv $(filter-out build/usb_types.sv,$(patsubst src/%.vir,build/%.sv,$(wildcard src/usb_*.vir src/cdc_*.vir src/lib_*.vir)))
+USB_BUILD := $(USB_BUILD_CORE) $(patsubst src/%.vir,build/%.sv,$(wildcard src/board_*.vir src/app_*.vir))
 
 # Testbench sources.  tb/usb_host_bfm.v is an include file (tasks/macros
 # meant to be `include`d inside a TB module) and is never compiled on its own.
 TB_SIM_BFM_INC := tb/usb_host_bfm.v
 
-# iverilog-only behavioural cell models: yosys/nextpnr treat SB_IO and
-# SB_RAM40_4K as native cells, iverilog needs a simulation model (same
-# pattern as sb_io_sim.v).  sb_ram_sim.v is needed by every test target
-# that compiles build/usb.sv -- usb::RxRam / usb::SnapRam are plain
-# Virdant mods over ice40::SbRam40_4k cells now.
+# Simulation models of the iCE40 SB_RAM40_4K and SB_IO cells (yosys and
+# nextpnr treat them as native cells).
 SB_RAM_SIM := tb/sb_ram_sim.v
 
 ## html — render wiki/*.md to build/html/*.html for browser reading.
@@ -82,13 +71,8 @@ build/html/%.html: wiki/%.md build/html/style.header.html | build/html
 
 all: build test synth
 
-## build — Virdant-side green check.  src/top.vir now carries a real
-## `export mod Top for ice40::Fomu` (platform wrapper), so vir build
-## emits the wrapper `module Top` (instantiating the ext mod
-## \top::FomuTop) into build/top.sv plus the manifest.  The check is
-## that the wrapper EXISTS — the old "top.sv must stay empty"
-## invariant guarded against the ext mod drifting into codegen and
-## died with the platform export.
+## build — vir build, checking that the platform wrapper (build/top.sv,
+## from src/top.vir's `Top for ice40::Fomu`) was emitted.
 build:
 	python3 scripts/gen_descriptors.py --check
 	$(VIR) build
@@ -107,13 +91,9 @@ build:
 descriptors:
 	python3 scripts/gen_descriptors.py
 
-## test — the PoC's primary acceptance: all iverilog testbenches pass.
+## test — the PoC's primary acceptance: all Verilator testbenches pass.
 test: build test-crc test-usb-phy test-usb-serial
 
-# The crc and usb-phy TBs need only the modules they drive directly +
-# the ones instantiated inside usb.sv -- NOT echo/uart (build/echo.sv
-# instantiates the uart::UartSender/UartReceiver mods, which only land
-# in build/uart.sv).
 test-crc: tools
 	$(VERILATOR) $(VFLAGS) --top-module tb_crc -o tb_crc_ver \
 	    --Mdir build/obj_verilator_crc $(SB_RAM_SIM) \

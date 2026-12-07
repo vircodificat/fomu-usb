@@ -6,8 +6,8 @@
 // pads), mirroring export mod Top in src/top.vir: the POR
 // (\board_por::PowerOnReset -- a plain Virdant mod whose ~175 ms count is
 // inlined, so this sim eats the full 8.4M-cycle attach delay), the
-// Virdant USB core (the generated build/usb.sv
-// \usb::UsbCore), and the ext SB_IO pad pair (\board_pads::UsbPads,
+// Virdant USB core (the generated build/usb_core.sv
+// \usb_core::UsbCore), and the ext SB_IO pad pair (\board_pads::UsbPads,
 // ext/usb_pads.sv -- the only `inout` in the design).  The Virdant
 // platform wrapper (the generated build/top.sv `module Top`) ties
 // usb_dp_pu/led_* constant and has no parameters, so the full-device
@@ -62,7 +62,7 @@ module tb_usb_serial;
     wire [9:0] usb_tx_data;    // echo tx pipe payload (echo -> core)
     wire       usb_tx_ready;   // core tx FIFO room (core -> echo)
 
-    \usb::UsbCore dut(
+    \usb_core::UsbCore dut(
         .clock(clk),
         .por_done(por_done),
         .\rx.data  (usb_rx_data),
@@ -82,14 +82,14 @@ module tb_usb_serial;
         .\usb.output_enable (output_enable),
         .\usb.dp_rx         (dp_rx), .\usb.dn_rx         (dn_rx));
 
-    // The Virdant echo server (generated Verilog from src/echo.vir) and
+    // The Virdant echo server (generated Verilog from src/app_echo.vir) and
     // the raw UART loop wires -- mirrors export mod Top in src/top.vir:
     // host bytes are rendered onto uart_txd at 115200 8N1 and looped
     // into uart_rxd, and whatever the echo server reads there goes back
     // to the host.
     wire       uart_txd, uart_rxd;
 
-    \echo::EchoServer echo(
+    \app_echo::EchoServer echo(
         .clock(clk),
         .\usb_rx.data  (usb_rx_data),
         .\usb_rx.ready (usb_rx_ready),

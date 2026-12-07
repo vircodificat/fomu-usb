@@ -1,5 +1,5 @@
+import app_uart
 import lib_fifo
-import uart
 
 //> The echo server: the bridge between the USB core's byte stream and
 //> the raw UART wires (wired up in src/top.vir).
@@ -12,7 +12,7 @@ import uart
 //>     host <--USB-- usb_tx (Pipe) <-- hold slot <-- UartReceiver <-- rxd
 //>
 //> Bytes from the host are *rendered* onto the raw `txd` line at
-//> 115200 8N1 (src/uart.vir); bytes read from the raw `rxd` line are
+//> 115200 8N1 (src/app_uart.vir); bytes read from the raw `rxd` line are
 //> pushed back to the host unmodified.  The loop that turns this into
 //> an echo lives at the top level (`txd` registered into `rxd`), so
 //> the lines stay consumable: cut that one wire and drive `rxd` from
@@ -41,7 +41,7 @@ pub mod EchoServer {
     //> `usb_rx.ready` (room) is high while it holds fewer than 12 bytes;
     //> the 4 slots still free at that threshold absorb the bytes in
     //> flight in the USB core's pop pipeline (rx_pop_d -> rx_valid_r ->
-    //> rx_valid in mem::CdcDataPlane) after the throttle takes effect,
+    //> rx_valid in cdc_dataplane::CdcDataPlane) after the throttle takes effect,
     //> so it never overflows.  The server pops at most one byte per
     //> sender frame (~4170 clks apart) and never pops an empty FIFO; the
     //> registered sender load strobe (`pop_r`) pairs with the byte the
@@ -65,7 +65,7 @@ pub mod EchoServer {
     // The room throttle keeps it from ever filling.
     unused fifo.full
 
-    mod sender of uart::UartSender {
+    mod sender of app_uart::UartSender {
         it.clock := clock
         it.data  := fifo.rd_data
         it.data_valid := pop_r
@@ -81,7 +81,7 @@ pub mod EchoServer {
         it <= fifo_pop
     }
 
-    mod receiver of uart::UartReceiver {
+    mod receiver of app_uart::UartReceiver {
         it.clock   := clock
         it.uart_rx := rxd
     }

@@ -1,11 +1,11 @@
 //! The USB receive path: RxPacketCore (the decoder FSM; the server of
-//! the phy::RxBitStream socket and the publisher of the
+//! the usb_phy::RxBitStream socket and the publisher of the
 //! one-packet-lifetime usb_types::RxPacketInfo lane) and RxClassifier
 //! (capture enables + the bad accumulator).
 
-import crc
 import lib_bram
-import phy
+import usb_crc
+import usb_phy
 import usb_types
 
 enum type RxPktState {
@@ -14,7 +14,7 @@ enum type RxPktState {
     Body = 0b10w2
 }
 
-//> `RxPacketCore` is the synchronous FSM that owns the phy::RxBitStream
+//> `RxPacketCore` is the synchronous FSM that owns the usb_phy::RxBitStream
 //> socket (the decoder is the server of the packet/bit seam, mirroring
 //> TxPacket on the TX side): it matches the PHY's packet events into the
 //> framing FSM, classifies each packet by PID family through RxClassifier,
@@ -27,12 +27,12 @@ pub mod RxPacketCore {
     incoming reset : Bit
     incoming bus_reset : Bit
     incoming dt_rd_addr : Word[6]
-    //> The device address (owned by endpoint::Ep0): the token match is
+    //> The device address (owned by usb_ep0::Ep0): the token match is
     //> decoded ONCE here, next to the lane registers, and re-driven as
     //> registered facts (timing: see DECISIONS.md#d01).
     incoming dev_addr : Word[7]
 
-    server socket rx of phy::RxBitStream
+    server socket rx of usb_phy::RxBitStream
 
     // ---- the rx socket, matched into framing events ---------------------
     wire inp : Valid[Bit] {
@@ -100,14 +100,14 @@ pub mod RxPacketCore {
         }
     }
 
-    mod crc5 of crc::Crc5 {
+    mod crc5 of usb_crc::Crc5 {
         it.clock   := clock
         it.reset   := sop || reset || bus_reset
         it.advance := bit_valid && (st == #Body) && !sec
         && (nb >= 8w5) && (nb < 24w5)
         it.din     := bit_i
     }
-    mod crc16 of crc::Crc16 {
+    mod crc16 of usb_crc::Crc16 {
         it.clock := clock
         it.reset := sop || reset || bus_reset
         it.adv   := bit_valid && (st == #Body) && sec

@@ -1,10 +1,11 @@
-import endpoint
-import mem
-import phy
-import rx
-import tx
+import cdc_bulk_ep
+import cdc_dataplane
 import usb_descriptors
+import usb_ep0
+import usb_phy
 import usb_router
+import usb_rx
+import usb_tx
 import usb_types
 
 //> `UsbCore` is the USB device: wiring only, plus the reset gate.
@@ -26,7 +27,7 @@ pub mod UsbCore {
     }
 
     // ---- bus side: PHY and packet engines ----------------------------------
-    mod usbphy of phy::Phy {
+    mod usbphy of usb_phy::Phy {
         it.clock := clock
         it.reset := reset
         usb      :=: it.pads
@@ -34,14 +35,14 @@ pub mod UsbCore {
         txpacket.tx :=: it.tx
     }
 
-    mod txpacket of tx::TxPacket {
+    mod txpacket of usb_tx::TxPacket {
         it.clock    := clock
         it.reset    := reset
         it.tx_start := router.tx_start
         it.fetch    :=: router.fetch
     }
 
-    mod rxpacket of rx::RxPacketCore {
+    mod rxpacket of usb_rx::RxPacketCore {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
@@ -61,7 +62,7 @@ pub mod UsbCore {
     }
 
     // ---- EP0: control ------------------------------------------------------
-    mod ep0 of endpoint::Ep0 {
+    mod ep0 of usb_ep0::Ep0 {
         it.clock     := clock
         it.reset     := reset
         it.bus_reset := usbphy.bus_reset
@@ -77,7 +78,7 @@ pub mod UsbCore {
     }
 
     // ---- EP1: bulk (the byte pipes) ----------------------------------------
-    mod bulk_ep of endpoint::CdcBulkEp {
+    mod bulk_ep of cdc_bulk_ep::CdcBulkEp {
         it.clock        := clock
         it.reset        := reset
         it.bus_reset    := usbphy.bus_reset
@@ -88,7 +89,7 @@ pub mod UsbCore {
         it.rx_room      := dataplane.rx_room_ok
     }
 
-    mod loader of tx::SnapshotLoader {
+    mod loader of cdc_dataplane::SnapshotLoader {
         it.clock     := clock
         it.reset     := reset
         it.bus_reset := usbphy.bus_reset
@@ -97,7 +98,7 @@ pub mod UsbCore {
         router.ep1_payload :=: it.fetch
     }
 
-    mod dataplane of mem::CdcDataPlane {
+    mod dataplane of cdc_dataplane::CdcDataPlane {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
@@ -110,7 +111,7 @@ pub mod UsbCore {
     }
 
     // ---- EP2: CDC notification (never has data) -----------------------------
-    mod ep2 of endpoint::NakEndpoint {
+    mod ep2 of cdc_bulk_ep::NakEndpoint {
         it.clock := clock
         it.reset := reset
         it.port  :=: router.ep2

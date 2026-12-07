@@ -5,7 +5,7 @@
 import usb_desc_table
 import usb_types
 
-//> EP0's view of the descriptor store (client: endpoint::Ep0, server:
+//> EP0's view of the descriptor store (client: usb_ep0::Ep0, server:
 //> DescriptorServer).
 pub socket DescPort {
     //> GET_DESCRIPTOR lookup: the request's wValue high byte

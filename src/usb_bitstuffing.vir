@@ -3,11 +3,11 @@
 //! stream transformers -- the parents own the packet FSM and the
 //! bit/sample phase.
 //!
-//! BitDestuffer (receive): phy::RxPhy hands it one @Valid payload
+//! BitDestuffer (receive): usb_phy::RxPhy hands it one @Valid payload
 //! per decoded NRZI bit; stuffed 0s are consumed silently and a 1
 //! in a stuffed slot is a stuffing violation (§7.1.9.1).
 //!
-//! BitStuffer (transmit): phy::TxPhy forwards the raw-bit stream
+//! BitStuffer (transmit): usb_phy::TxPhy forwards the raw-bit stream
 //! plus the bit-time strobes; `stuff_next` says the NEXT bit time
 //! is a stuffed 0 -- the engine toggles the level at that edge and
 //! consumes no raw bit, so a stuffed 0 costs a bit time but no raw
@@ -21,7 +21,7 @@
 //> (violation, latched into the parent's sticky `error`).
 //>
 //> Everything is edge-synchronous and registered: the parent
-//> (phy::RxPhy) owns clock recovery and hands over one @Valid payload
+//> (usb_phy::RxPhy) owns clock recovery and hands over one @Valid payload
 //> per sampled bit -- the Valid tag IS the sample point -- so this
 //> mod never sees a sample phase, a pre-edge value, or the packet
 //> FSM's state.  `clear` marks the packet boundary (pulse at SOP):
@@ -36,7 +36,7 @@ pub mod BitDestuffer {
     incoming clock : Clock
     //> Synchronous reset.
     incoming reset : Bit
-    //> Decoded NRZI bit stream (nrzi::NrziDecoder), one @Valid payload
+    //> Decoded NRZI bit stream (usb_nrzi::NrziDecoder), one @Valid payload
     //> per sampled bit.
     incoming inp : Valid[Bit]
     //> Packet boundary: clear the consecutive-ones run and

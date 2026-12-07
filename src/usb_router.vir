@@ -71,7 +71,7 @@ pub mod EpRouter {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
-    //> The decoded-packet lane and its token facts (rx::RxPacketCore).
+    //> The decoded-packet lane and its token facts (usb_rx::RxPacketCore).
     incoming pkt : Valid[usb_types::RxPacketInfo]
     incoming tok : usb_types::TokenFacts
     incoming dat : usb_types::DataRec
@@ -230,7 +230,7 @@ pub mod EpRouter {
     }
     //> The winning response: EP0 > EP1 > EP2.  Responses answer tokens,
     //> one token at a time, so in practice they never coincide.
-    //> Registered for timing; phy::TxPhy's guard is a clock shorter
+    //> Registered for timing; usb_phy::TxPhy's guard is a clock shorter
     //> to compensate.
     outgoing reg tx_start : Valid[usb_types::TxRec] {
         initial it <= @Invalid()
@@ -259,7 +259,7 @@ pub mod EpRouter {
     {
         it.addr := fetch.addr
     }
-    //> EP1's payload source (tx::SnapshotLoader).  EP2 never sends a
+    //> EP1's payload source (cdc_dataplane::SnapshotLoader).  EP2 never sends a
     //> payload.
     client socket ep1_payload of usb_types::FetchRequest
         where it.addr dependson fetch.addr

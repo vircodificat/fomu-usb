@@ -1,7 +1,9 @@
+//! The bulk endpoint's data plane: CdcDataPlane (packet-level <->
+//! byte-pipe adaptation) and SnapshotLoader (the bulk-IN snapshot).
+
+import lib_bram
 import lib_fifo
 import usb_types
-// The bulk endpoint's data plane: CdcDataPlane (packet-level <->
-// byte-pipe adaptation over two lib_fifo FIFOs).
 
 //> `CdcDataPlane` is the bulk endpoint's data plane: it adapts packet-level
 //> transfers to simple byte pipes by bursting whole received payloads into a
@@ -13,10 +15,10 @@ pub mod CdcDataPlane {
     incoming reset : Bit
     incoming bus_reset : Bit
     //> 1-clock pulse: the serial endpoint accepted the OUT packet now
-    //> on the lane (endpoint::CdcBulkEp's accept); move its payload from
+    //> on the lane (cdc_bulk_ep::CdcBulkEp's accept); move its payload from
     //> the rx packet RAM into the rx FIFO.
     incoming ser_accept : Bit
-    //> The lane's data record (rx::RxPacketCore's dat).
+    //> The lane's data record (usb_rx::RxPacketCore's dat).
     incoming dat : usb_types::DataRec
     incoming dt_rd_data : Word[8]
 
@@ -171,5 +173,81 @@ pub mod CdcDataPlane {
     outgoing reg rx_room_ok : Bit {
         initial it <= false
         it <= rx_sum <= 64w8
+    }
+}
+
+//> `SnapshotLoader` freezes a serial-EP response into a tiny snapshot
+//> RAM when the response is armed, so the packet transmitter can fetch
+//> bytes at its own pace without contending with the live FIFO head,
+//> which would otherwise move (or empty) mid-packet.  An unacknowledged
+//> packet is retransmitted from the same snapshot.
+pub mod SnapshotLoader {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming bus_reset : Bit
+    //> 1-clock pulse: snapshot this many bytes off the FIFO head
+    //> (cdc_bulk_ep::CdcBulkEp's snap_load).
+    incoming load : Valid[Word[7]]
+    //> The tx FIFO head (popped by load_run).
+    incoming fifo_head : Word[8]
+
+    //> The snapshot's bytes (two registered stages: the fetch address,
+    //> the RAM read).
+    server socket fetch of usb_types::FetchRequest {
+        it.data := snapram.rd
+    }
+
+    wire arm_fresh : Bit {
+        it := match load {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+    wire tx_len : Word[7] {
+        it := match load {
+            with @Valid(n)  => n
+            with @Invalid() => 0w7
+        }
+    }
+    reg rd_addr : Word[7] {
+        initial it <= 0w7
+        it <= fetch.addr
+    }
+    outgoing reg load_run : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when arm_fresh => tx_len != 0w7
+            when it        => any(rem[7..1])
+            else => it
+        }
+    }
+    reg li : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset || bus_reset => 0w7
+            when arm_fresh => 0w7
+            when load_run => it + 1w7
+            else => it
+        }
+    }
+    reg rem : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset || bus_reset => 0w7
+            when arm_fresh => tx_len
+            when load_run => it - 1w7
+            else => it
+        }
+    }
+    //> The snapshot buffer.  Writes are confined to the lower half
+    //> (li < 64), so reads from the rest of the RAM never see capture
+    //> data.
+    mod snapram of lib_bram::Bram256x8 {
+        it.clock := clock
+        it.we    := load_run && !arm_fresh && !(reset || bus_reset) && !li[6]
+        it.wa    := word(0w1, li)
+        it.wd    := fifo_head
+        it.ra    := word(0w1, rd_addr)
     }
 }
