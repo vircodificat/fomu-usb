@@ -137,7 +137,7 @@ mod RxPhy {
     //> (USB 2.0 §7.1.11: FS data rate 12 Mb/s = 83.33 ns bit time =
     //> 4 clock cycles per bit at 48 MHz)
     incoming clock : Clock
-    //> Synchronous reset (core reset from UsbController).
+    //> Synchronous reset (core reset from UsbCore).
     //> Deliberately NOT asserted on bus reset: the bus-reset detector lives here.
     incoming reset : Bit
 
@@ -358,7 +358,7 @@ mod TxPhy {
     //> (USB 2.0 §7.1.11: FS data rate 12 Mb/s = 83.33 ns bit time =
     //> 4 clock cycles per bit at 48 MHz)
     incoming clock : Clock
-    //> Synchronous reset (core reset from UsbController).
+    //> Synchronous reset (core reset from UsbCore).
     incoming reset : Bit
 
     //> The packet/bit seam (see TxBitStream) from tx::TxPacket.

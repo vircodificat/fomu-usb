@@ -165,7 +165,7 @@ pub mod BitDestuffer {
 pub mod BitStuffer {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset (core reset from UsbController).
+    //> Synchronous reset (core reset from UsbCore).
     incoming reset : Bit
     //> 1-clock strobe: packet-start edge; clear the stuffing state.
     incoming clear : Bit

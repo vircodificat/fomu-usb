@@ -6,8 +6,8 @@
 // pads), mirroring export mod Top in src/top.vir: the POR
 // (\board_por::PowerOnReset -- a plain Virdant mod whose ~175 ms count is
 // inlined, so this sim eats the full 8.4M-cycle attach delay), the
-// Virdant USB controller (the generated build/usb.sv
-// \usb::UsbController), and the ext SB_IO pad pair (\board_pads::UsbPads,
+// Virdant USB core (the generated build/usb.sv
+// \usb::UsbCore), and the ext SB_IO pad pair (\board_pads::UsbPads,
 // ext/usb_pads.sv -- the only `inout` in the design).  The Virdant
 // platform wrapper (the generated build/top.sv `module Top`) ties
 // usb_dp_pu/led_* constant and has no parameters, so the full-device
@@ -62,7 +62,7 @@ module tb_usb_serial;
     wire [9:0] usb_tx_data;    // echo tx pipe payload (echo -> core)
     wire       usb_tx_ready;   // core tx FIFO room (core -> echo)
 
-    \usb::UsbController dut(
+    \usb::UsbCore dut(
         .clock(clk),
         .por_done(por_done),
         .\rx.data  (usb_rx_data),
@@ -507,7 +507,7 @@ module tb_usb_serial;
         req[0] = 8'h00; req[1] = 8'h09; req[2] = 8'h01; req[3] = 8'h00;
         req[4] = 8'h00; req[5] = 8'h00; req[6] = 8'h00; req[7] = 8'h00;
         ctrl_no_data(7'd42);
-        check(dut.core.ep0.configured === 1'b1, "S2: configured");
+        check(dut.ep0.configured === 1'b1, "S2: configured");
 
         // ---------------------------------------------------------------
         // 3. negative: token to the OLD address (0) must get NO response
@@ -703,8 +703,8 @@ module tb_usb_serial;
         $display("--- S7: bus reset (10 ms SE0)");
         host.host_reset;
         host.host_idle(256);
-        check(dut.core.ep0.dev_addr === 7'd0, "S7: address back to 0");
-        check(dut.core.ep0.configured === 1'b0, "S7: unconfigured");
+        check(dut.ep0.dev_addr === 7'd0, "S7: address back to 0");
+        check(dut.ep0.configured === 1'b0, "S7: unconfigured");
 
         $display("--- S7: re-enumerate at address 7");
         req[0] = 8'h80; req[1] = 8'h06; req[2] = 8'h00; req[3] = 8'h01;
@@ -766,11 +766,11 @@ module tb_usb_serial;
         // (rxpacket.pkt, level not pulsed; union variants pack from the
         // MSB: data variant = pid[8:5], len[15:9], crc_ok[16] -- same
         // layout tb_usb_phy.v decodes); the old flat dt_* wires are gone.
-        if (dut.core.rxpacket.pkt[1:0] == 2'b10
-            && dut.core.rxpacket.pkt[4:2] == 3'b010) begin
+        if (dut.rxpacket.pkt[1:0] == 2'b10
+            && dut.rxpacket.pkt[4:2] == 3'b010) begin
             $display("[%0t] RX pkt: dt_len=%0d dt_crc_ok=%b",
-                     $time, dut.core.rxpacket.pkt[15:9],
-                     dut.core.rxpacket.pkt[16]);
+                     $time, dut.rxpacket.pkt[15:9],
+                     dut.rxpacket.pkt[16]);
         end
     end
 

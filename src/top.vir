@@ -34,15 +34,15 @@ pub mod Top for ice40::Fomu {
         usb_dp := it.usb_dp
         usb_dn := it.usb_dn
 
-        it.usb :=: usb_controller.usb
+        it.usb :=: usb_core.usb
     }
 
-    // The USB controller: everything between the byte stream and the
+    // The USB core: everything between the byte stream and the
     // pads, in Virdant (src/usb.vir).  Its pad-facing side is
     // unidirectional wires (dp_rx/dn_rx in; dp_tx/dn_tx/output_enable
     // out) -- the only bidirectional nets in the design live inside
     // the UsbPads ext mod above.
-    mod usb_controller of usb::UsbController {
+    mod usb_core of usb::UsbCore {
         it.clock    := clock
         it.por_done := por.done
     }
@@ -53,15 +53,15 @@ pub mod Top for ice40::Fomu {
     mod echo of echo::EchoServer {
         it.clock := clock
 
-        it.usb_rx         :=: usb_controller.rx
-        usb_controller.tx :=: it.usb_tx
+        it.usb_rx         :=: usb_core.rx
+        usb_core.tx :=: it.usb_tx
     }
 
     // The LEDs indicate USB activity: red per byte from the host,
     // green per byte to the host (active low).
     mod rx_led of board_pads::ActivityLed {
         it.clock := clock
-        it.pulse := match usb_controller.rx.data {
+        it.pulse := match usb_core.rx.data {
             with @Valid(?)  => true
             with @Invalid() => false
         }

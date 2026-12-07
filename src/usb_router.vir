@@ -259,7 +259,7 @@ pub mod EpRouter {
     {
         it.addr := fetch.addr
     }
-    //> EP1's payload source (tx::UsbSnapshotLoader).  EP2 never sends a
+    //> EP1's payload source (tx::SnapshotLoader).  EP2 never sends a
     //> payload.
     client socket ep1_payload of usb_types::FetchRequest
         where it.addr dependson fetch.addr

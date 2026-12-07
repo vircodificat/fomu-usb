@@ -4,14 +4,14 @@ import usb_types
 
 //> The USB endpoint protocol mods: Ep0 (the EP0 control endpoint:
 //> SETUP -> parse/setup/arm -> data stage -> status handshake, plus
-//> the CDC requests), Serial (the EP1 bulk endpoint: data toggles
+//> the CDC requests), CdcBulkEp (the EP1 bulk endpoint: data toggles
 //> + ACK/NAK/arm decisions) and NakEndpoint (EP2, always NAKs).  Each
 //> plugs into usb_router::EpRouter through a usb_types::EpPort: claimed
 //> tokens, granted data packets and ACKs in; 1-clock response requests
-//> out.  Ep0 and Serial are factored into functional helpers: Ep0
+//> out.  Ep0 and CdcBulkEp are factored into functional helpers: Ep0
 //> into Ep0ReqDecode (request latch + decode) and Ep0SendEngine
-//> (data-stage datapath); Serial into SerialOutData (accept/reject)
-//> and SerialInData (arm/retransmit).
+//> (data-stage datapath); CdcBulkEp into CdcBulkOut (accept/reject)
+//> and CdcBulkIn (arm/retransmit).
 //>
 //> usb_ep0 -- control transfer state machine (USB 2.0 §8.5.5) + CDC
 //> requests.  Every reg's next-state below is a priority chain,
@@ -67,7 +67,7 @@ enum type Ep0State {
 pub mod Ep0 {
     //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
+    //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
     //> Bus reset strobe (via the core, from phy::RxPhy): flushes any
     //> transfer in progress.
@@ -306,7 +306,7 @@ pub mod Ep0 {
 mod Ep0ReqDecode {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
+    //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
     //> Bus reset strobe: flushes the request pipeline.
     incoming bus_reset : Bit
@@ -614,7 +614,7 @@ mod Ep0ReqDecode {
 mod Ep0SendEngine {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
+    //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
     //> Bus reset strobe: flushes the send datapath.
     incoming bus_reset : Bit
@@ -729,10 +729,10 @@ mod Ep0SendEngine {
     }
 }
 
-//> usb_serial -- EP1 bulk endpoint protocol.  Data toggles + ACK/NAK/
+//> CdcBulkEp -- EP1 bulk endpoint protocol.  Data toggles + ACK/NAK/
 //> arm decisions only -- data movement lives elsewhere (the FIFOs in
-//> mem::UsbByteStream, the snapshot RAM in tx::UsbSnapshotLoader,
-//> the tx byte mux in usb::UsbUart).  IN packets are snapshotted from
+//> mem::CdcDataPlane, the snapshot RAM in tx::SnapshotLoader,
+//> the payload fetch in usb_router::EpRouter).  IN packets are snapshotted from
 //> the tx FIFO into the snapshot RAM at arm time (via resp_fresh), so an
 //> unacknowledged packet is retransmitted byte-identically (same
 //> data pid) until the host ACKs.  Data toggles reset on bus reset
@@ -747,15 +747,15 @@ mod Ep0SendEngine {
 //>
 //> Factored into three mods: this top keeps the tx response
 //> registers and the OUT-armed state;
-//> endpoint::SerialOutData owns the bulk-OUT accept/reject decision
-//> (+ the rx toggle); endpoint::SerialInData owns the bulk-IN
+//> endpoint::CdcBulkOut owns the bulk-OUT accept/reject decision
+//> (+ the rx toggle); endpoint::CdcBulkIn owns the bulk-IN
 //> arm/retransmit bookkeeping (+ the tx toggle).  Every reg's
 //> next-state is a priority chain -- load-bearing for the 48 MHz
 //> timing (see wiki/usb-serial.md).
-pub mod Serial {
+pub mod CdcBulkEp {
     //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
+    //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
     //> Bus reset strobe (via the core): flushes the protocol state.
     incoming bus_reset : Bit
@@ -763,7 +763,7 @@ pub mod Serial {
     incoming set_cfg : Bit
 
     //> Tx FIFO status: something is queued for the host.  REGISTERED
-    //> (+1 clock stale -- see UsbByteStream's tx_nonempty_r): one
+    //> (+1 clock stale -- see CdcDataPlane's tx_nonempty_r): one
     //> LUT of registers in the arm enable and resp_* decodes
     //> instead of the FIFO's combinational empty decode.  Stale
     //> "empty" (flag low while a byte just landed) costs a
@@ -772,19 +772,19 @@ pub mod Serial {
     //> pops, which runs only while ser_ack_wait blocks a new arm).
     incoming tx_nonempty : Bit
     //> Tx FIFO fill (arm sizing: a fresh packet takes all of it; see
-    //> SerialInData).
+    //> CdcBulkIn).
     incoming txfifo_count : Word[7]
     //> 1: the whole OUT packet fits the rx FIFO (registered in
-    //> mem::UsbByteStream).
+    //> mem::CdcDataPlane).
     incoming rx_room : Bit
 
     //> Endpoint 1's connection to the core (usb_router::EpRouter).
-    //> Bulk-IN payloads stream from the snapshot (tx::UsbSnapshotLoader,
+    //> Bulk-IN payloads stream from the snapshot (tx::SnapshotLoader,
     //> loaded on snap_load).
     client socket port of usb_types::EpPort {
         // an OUT to EP1 is armed: accept the data packet that follows
         it.dt_want  := ser_busy
-        // our IN packet is in flight (see SerialInData)
+        // our IN packet is in flight (see CdcBulkIn)
         it.ack_wait := indata.ser_ack_wait
         it.resp     := if {
             when resp_req => @Valid(${pid=resp_pid, len=resp_len})
@@ -798,12 +798,12 @@ pub mod Serial {
 
 
     // ---- out/in data stages -------------------------------------------
-    //> The bulk-OUT accept/reject decision (endpoint::SerialOutData)
+    //> The bulk-OUT accept/reject decision (endpoint::CdcBulkOut)
     //> and the bulk-IN arm/retransmit bookkeeping
-    //> (endpoint::SerialInData).  The response registers below format
+    //> (endpoint::CdcBulkIn).  The response registers below format
     //> the helpers' decisions into the arbiter's 1-clock response
     //> requests.
-    mod outdata of SerialOutData {
+    mod outdata of CdcBulkOut {
         it.clock        := clock
         it.reset        := reset
         it.bus_reset    := bus_reset
@@ -813,7 +813,7 @@ pub mod Serial {
         it.dat          := port.dat
         it.rx_room      := rx_room
     }
-    mod indata of SerialInData {
+    mod indata of CdcBulkIn {
         it.clock        := clock
         it.reset        := reset
         it.bus_reset    := bus_reset
@@ -882,7 +882,7 @@ pub mod Serial {
         }
     }
     //> 1-clock pulse: a fresh IN packet of this many bytes was armed;
-    //> snapshot them off the tx FIFO head (tx::UsbSnapshotLoader).
+    //> snapshot them off the tx FIFO head (tx::SnapshotLoader).
     outgoing snap_load : Valid[Word[7]] {
         it := if {
             when resp_req && resp_fresh => @Valid(resp_len)
@@ -890,7 +890,7 @@ pub mod Serial {
         }
     }
     //> 1-clock pulse, with the ACK response: the OUT packet was accepted
-    //> (mem::UsbByteStream moves its payload into the rx FIFO).
+    //> (mem::CdcDataPlane moves its payload into the rx FIFO).
     outgoing reg accept : Bit {
         initial it <= false
         it <= if {
@@ -912,11 +912,11 @@ pub mod Serial {
     }
 
     // The data record's len field is unread here: the rx push
-    // (mem::UsbByteStream) counts the packet's bytes itself, and the
+    // (mem::CdcDataPlane) counts the packet's bytes itself, and the
     // whole packet is accepted or rejected on rx_room alone.
 }
 
-//> serial_out_data -- the EP1 bulk-OUT data stage.  Registers the
+//> CdcBulkOut -- the EP1 bulk-OUT data stage.  Registers the
 //> accept/reject decision one clock after the data accept grant:
 //> dt_acc takes a packet with good CRC, the expected data pid (per
 //> the rx toggle tog_rx) and room in the rx FIFO; dt_rej takes
@@ -925,26 +925,26 @@ pub mod Serial {
 //> The +1-clock registered decision is load-bearing for the 48 MHz
 //> timing (the room check crosses the rx FIFO count -- see
 //> wiki/usb-serial.md).  The response registers that consume
-//> dt_acc / dt_rej live in endpoint::Serial.
-mod SerialOutData {
+//> dt_acc / dt_rej live in endpoint::CdcBulkEp.
+mod CdcBulkOut {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
+    //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
     //> Bus reset strobe: flushes the accept state.
     incoming bus_reset : Bit
     //> Pulse: SET_CONFIGURATION completed (reset the bulk toggles).
     incoming set_cfg : Bit
-    //> An OUT data packet is expected (endpoint::Serial's armed state).
+    //> An OUT data packet is expected (endpoint::CdcBulkEp's armed state).
     incoming ser_busy : Bit
     //> The accepted data packet's strobe: an armed OUT to EP1 (the
     //> accept decision here is registered one clock after it).
     incoming dt_valid : Bit
     //> The accepted data record (decoded from the broadcast lane by
-    //> endpoint::Serial).
+    //> endpoint::CdcBulkEp).
     incoming dat : usb_types::DataRec
     //> 1: the whole OUT packet fits the rx FIFO (registered in
-    //> mem::UsbByteStream).
+    //> mem::CdcDataPlane).
     incoming rx_room : Bit
 
     wire dt        : usb_types::DataRec {
@@ -992,18 +992,18 @@ mod SerialOutData {
 
 }
 
-//> serial_in_data -- the EP1 bulk-IN data stage.  Arms and tracks
+//> CdcBulkIn -- the EP1 bulk-IN data stage.  Arms and tracks
 //> the in-flight packet: arm_new arms a fresh packet off the tx FIFO
 //> (an IN token, nothing unacknowledged, something to send) and
 //> load_len sizes it (the tx FIFO count); ser_ack_wait marks the
 //> unacknowledged snapshot (retransmit on retry, same pid; forgotten
 //> at the ACK); pkt_len holds the snapshot's byte count; tog_tx is
 //> the tx data toggle, advanced by the ACK.  The response registers
-//> that consume these live in endpoint::Serial.
-mod SerialInData {
+//> that consume these live in endpoint::CdcBulkEp.
+mod CdcBulkIn {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
+    //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
     //> Bus reset strobe: flushes the arm/retransmit state.
     incoming bus_reset : Bit
@@ -1014,7 +1014,7 @@ mod SerialInData {
     //> Our in-flight packet was ACKed.
     incoming hs_ack : Bit
     //> Tx FIFO status: something is queued for the host.  REGISTERED
-    //> (+1 clock stale -- see UsbByteStream's tx_nonempty_r): the
+    //> (+1 clock stale -- see CdcDataPlane's tx_nonempty_r): the
     //> arm enable becomes one LUT of registers.
     incoming tx_nonempty : Bit
     //> Tx FIFO fill (arm sizing: a fresh packet takes all of it; see
@@ -1036,11 +1036,11 @@ mod SerialInData {
     wire load_len_i : Word[7] {
         it := txfifo_count
     }
-    //> Forwarded to the response registers in endpoint::Serial.
+    //> Forwarded to the response registers in endpoint::CdcBulkEp.
     outgoing arm_new : Bit dependson tk_in, tx_nonempty {
         it := arm_new_i
     }
-    //> Forwarded to the response registers in endpoint::Serial.
+    //> Forwarded to the response registers in endpoint::CdcBulkEp.
     outgoing load_len : Word[7] dependson txfifo_count {
         it := load_len_i
     }

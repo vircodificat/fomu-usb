@@ -3,7 +3,7 @@ import lib_bram
 import phy
 import usb_types
 // The USB transmit path: TxPacket (the single serialization engine)
-// and UsbSnapshotLoader (freezes the serial endpoint's response for
+// and SnapshotLoader (freezes the serial endpoint's response for
 // retransmit-safe transmission).  Which endpoint owns the packetizer
 // is decided by usb_router::EpRouter.
 
@@ -196,17 +196,17 @@ pub mod TxPacket {
     }
 }
 
-//> `UsbSnapshotLoader` freezes a serial-EP response into a tiny snapshot
+//> `SnapshotLoader` freezes a serial-EP response into a tiny snapshot
 //> RAM when the response is armed, so the packet transmitter can fetch
 //> bytes at its own pace without contending with the live FIFO head,
 //> which would otherwise move (or empty) mid-packet.  An unacknowledged
 //> packet is retransmitted from the same snapshot.
-pub mod UsbSnapshotLoader {
+pub mod SnapshotLoader {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
     //> 1-clock pulse: snapshot this many bytes off the FIFO head
-    //> (endpoint::Serial's snap_load).
+    //> (endpoint::CdcBulkEp's snap_load).
     incoming load : Valid[Word[7]]
     //> The tx FIFO head (popped by load_run).
     incoming fifo_head : Word[8]

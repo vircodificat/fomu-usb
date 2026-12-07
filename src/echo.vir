@@ -41,7 +41,7 @@ pub mod EchoServer {
     //> `usb_rx.ready` (room) is high while it holds fewer than 12 bytes;
     //> the 4 slots still free at that threshold absorb the bytes in
     //> flight in the USB core's pop pipeline (rx_pop_d -> rx_valid_r ->
-    //> rx_valid in mem::UsbByteStream) after the throttle takes effect,
+    //> rx_valid in mem::CdcDataPlane) after the throttle takes effect,
     //> so it never overflows.  The server pops at most one byte per
     //> sender frame (~4170 clks apart) and never pops an empty FIFO; the
     //> registered sender load strobe (`pop_r`) pairs with the byte the

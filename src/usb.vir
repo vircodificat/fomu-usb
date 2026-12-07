@@ -7,17 +7,23 @@ import usb_descriptors
 import usb_router
 import usb_types
 
-//> `UsbUart` is the composition root of the USB device: wiring only.
+//> `UsbCore` is the USB device: wiring only, plus the reset gate.
 //> The PHY and packet engines feed usb_router::EpRouter, which connects
 //> the three endpoints (EP0 control + descriptor store, EP1 bulk + its
 //> data plane, EP2 always-NAK) to the bus.
-mod UsbUart {
+pub mod UsbCore {
     incoming clock : Clock
-    incoming reset : Bit
+    incoming por_done : Bit
     client socket usb of usb_types::UsbTxRx
 
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]
+
+    //> Holds the core in reset until the power-on reset finishes.
+    reg reset : Bit {
+        initial it <= true
+        it <= !por_done
+    }
 
     // ---- bus side: PHY and packet engines ----------------------------------
     mod usbphy of phy::Phy {
@@ -40,7 +46,7 @@ mod UsbUart {
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
         usbphy.rx :=: it.rx
-        it.dt_rd_addr := bytestream.push_i[6..0]
+        it.dt_rd_addr := dataplane.push_i[6..0]
         it.dev_addr   := ep0.dev_addr
     }
 
@@ -71,31 +77,31 @@ mod UsbUart {
     }
 
     // ---- EP1: bulk (the byte pipes) ----------------------------------------
-    mod serial of endpoint::Serial {
+    mod bulk_ep of endpoint::CdcBulkEp {
         it.clock        := clock
         it.reset        := reset
         it.bus_reset    := usbphy.bus_reset
         it.set_cfg      := ep0.set_cfg
         it.port         :=: router.ep1
-        it.tx_nonempty  := bytestream.tx_nonempty
-        it.txfifo_count := bytestream.tx_count
-        it.rx_room      := bytestream.rx_room_ok
+        it.tx_nonempty  := dataplane.tx_nonempty
+        it.txfifo_count := dataplane.tx_count
+        it.rx_room      := dataplane.rx_room_ok
     }
 
-    mod loader of tx::UsbSnapshotLoader {
+    mod loader of tx::SnapshotLoader {
         it.clock     := clock
         it.reset     := reset
         it.bus_reset := usbphy.bus_reset
-        it.load      := serial.snap_load
-        it.fifo_head := bytestream.tx_head
+        it.load      := bulk_ep.snap_load
+        it.fifo_head := dataplane.tx_head
         router.ep1_payload :=: it.fetch
     }
 
-    mod bytestream of mem::UsbByteStream {
+    mod dataplane of mem::CdcDataPlane {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
-        it.ser_accept := serial.accept
+        it.ser_accept := bulk_ep.accept
         it.dat        := rxpacket.dat
         it.dt_rd_data := rxpacket.dt_rd_data
         it.tx_pop     := loader.load_run
@@ -108,32 +114,5 @@ mod UsbUart {
         it.clock := clock
         it.reset := reset
         it.port  :=: router.ep2
-    }
-}
-
-//> `UsbController` is the public top-level wrapper that gates the core in
-//> reset until power-on-reset finishes, shielding the fragile USB state
-//> machines from undriven inputs during bring-up while presenting a stable
-//> pad and byte-pipe interface to the rest of the design.
-pub mod UsbController {
-    incoming clock : Clock
-    incoming por_done : Bit
-
-    client socket usb of usb_types::UsbTxRx
-
-    client socket rx of Pipe[Word[8]]
-    server socket tx of Pipe[Word[8]]
-
-    reg core_reset : Bit {
-        initial it <= true
-        it <= !por_done
-    }
-
-    mod core of UsbUart {
-        it.clock := clock
-        it.reset := core_reset
-        usb :=: it.usb
-        rx :=: it.rx
-        tx :=: it.tx
     }
 }

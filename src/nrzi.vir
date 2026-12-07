@@ -105,7 +105,7 @@ pub mod NrziDecoder {
 pub mod NrziEncoder {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset (core reset from UsbController).
+    //> Synchronous reset (core reset from UsbCore).
     incoming reset : Bit
     //> 1-clock strobe: the bit-time decision edge.  `encode_bit` is
     //> consumed here -- a 1 holds the level, a 0 toggles it.

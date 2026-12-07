@@ -111,7 +111,7 @@ module tb_usb_phy;
     // held high, the packer would re-arm a packet every time the
     // engine's FSM returns to Idle.
     wire [12:0] tx_rec = tx_start ? {tx_len, tx_pid, 2'b10} : 13'd1;
-    // The TX chain split, wired exactly as usb::UsbUart wires it:
+    // The TX chain split, wired exactly as usb::UsbCore wires it:
     // TxPacket (packet record + payload fetch -> raw bit stream) above
     // TxPhy (raw bit stream -> pad drive).  raw_bit is a Valid[Bit]
     // stream packed as [2:0]: tag[1:0] (@Valid = 2'b10), bit[2].

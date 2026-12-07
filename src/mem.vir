@@ -1,19 +1,19 @@
 import lib_fifo
 import usb_types
-// The bulk endpoint's data plane: UsbByteStream (packet-level <->
+// The bulk endpoint's data plane: CdcDataPlane (packet-level <->
 // byte-pipe adaptation over two lib_fifo FIFOs).
 
-//> `UsbByteStream` is the bulk endpoint's data plane: it adapts packet-level
+//> `CdcDataPlane` is the bulk endpoint's data plane: it adapts packet-level
 //> transfers to simple byte pipes by bursting whole received payloads into a
 //> FIFO only when 64 bytes of room exist (so a packet never straddles the
 //> buffer), backpressuring the host accordingly, and queueing outgoing bytes
 //> for the loader to snapshot.
-pub mod UsbByteStream {
+pub mod CdcDataPlane {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
     //> 1-clock pulse: the serial endpoint accepted the OUT packet now
-    //> on the lane (endpoint::Serial's accept); move its payload from
+    //> on the lane (endpoint::CdcBulkEp's accept); move its payload from
     //> the rx packet RAM into the rx FIFO.
     incoming ser_accept : Bit
     //> The lane's data record (rx::RxPacketCore's dat).
