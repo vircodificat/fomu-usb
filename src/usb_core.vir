@@ -8,7 +8,8 @@ import usb_rx
 import usb_tx
 import usb_types
 
-//> `UsbCore` is the USB device: wiring only, plus the reset gate.
+//> `UsbCore` is the USB device: wiring only, plus the reset gate and
+//> the flush.
 //> The PHY and packet engines feed usb_router::EpRouter, which connects
 //> the three endpoints (EP0 control + descriptor store, EP1 bulk + its
 //> data plane, EP2 always-NAK) to the bus.
@@ -24,6 +25,13 @@ pub mod UsbCore {
     reg reset : Bit {
         initial it <= true
         it <= !por_done
+    }
+    //> `reset || bus_reset`, registered: flushes the rx path and the
+    //> endpoints.  The PHY takes plain `reset`, since it is the source
+    //> of `bus_reset`.
+    reg flush : Bit {
+        initial it <= true
+        it <= reset || usbphy.bus_reset
     }
 
     // ---- bus side: PHY and packet engines ----------------------------------
@@ -44,8 +52,7 @@ pub mod UsbCore {
 
     mod rxpacket of usb_rx::RxPacketCore {
         it.clock      := clock
-        it.reset      := reset
-        it.bus_reset  := usbphy.bus_reset
+        it.flush      := flush
         usbphy.rx :=: it.rx
         it.dt_rd_addr := dataplane.push_i[6..0]
         it.dev_addr   := ep0.dev_addr
@@ -54,7 +61,7 @@ pub mod UsbCore {
     mod router of usb_router::EpRouter {
         it.clock     := clock
         it.reset     := reset
-        it.bus_reset := usbphy.bus_reset
+        it.flush     := flush
         it.pkt       := rxpacket.pkt
         it.tok       := rxpacket.tok
         it.dat       := rxpacket.dat
@@ -65,7 +72,7 @@ pub mod UsbCore {
     mod ep0 of usb_ep0::Ep0 {
         it.clock     := clock
         it.reset     := reset
-        it.bus_reset := usbphy.bus_reset
+        it.flush     := flush
         it.dt_head   := rxpacket.dt_head
         it.port      :=: router.ep0
     }
@@ -80,8 +87,7 @@ pub mod UsbCore {
     // ---- EP1: bulk (the byte pipes) ----------------------------------------
     mod bulk_ep of cdc_bulk_ep::CdcBulkEp {
         it.clock        := clock
-        it.reset        := reset
-        it.bus_reset    := usbphy.bus_reset
+        it.flush        := flush
         it.set_cfg      := ep0.set_cfg
         it.port         :=: router.ep1
         it.tx_nonempty  := dataplane.tx_nonempty
@@ -91,8 +97,7 @@ pub mod UsbCore {
 
     mod loader of cdc_dataplane::SnapshotLoader {
         it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := usbphy.bus_reset
+        it.flush     := flush
         it.load      := bulk_ep.snap_load
         it.fifo_head := dataplane.tx_head
         router.ep1_payload :=: it.fetch
@@ -100,8 +105,7 @@ pub mod UsbCore {
 
     mod dataplane of cdc_dataplane::CdcDataPlane {
         it.clock      := clock
-        it.reset      := reset
-        it.bus_reset  := usbphy.bus_reset
+        it.flush      := flush
         it.ser_accept := bulk_ep.accept
         it.dat        := rxpacket.dat
         it.dt_rd_data := rxpacket.dt_rd_data

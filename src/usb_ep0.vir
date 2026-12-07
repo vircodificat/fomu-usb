@@ -67,9 +67,9 @@ pub mod Ep0 {
     incoming clock : Clock
     //> Synchronous reset, active high (core reset from UsbCore).
     incoming reset : Bit
-    //> Bus reset strobe (via the core, from usb_phy::RxPhy): flushes any
-    //> transfer in progress.
-    incoming bus_reset : Bit
+    //> UsbCore's flush (core reset or bus reset): aborts any transfer in
+    //> progress.
+    incoming flush : Bit
     //> Payload head window, packet bytes 0..7 (usb_rx::RxPacketCore's flopped
     //> head shadow -- EP0 only ever reads the 8-byte request header:
     //> the SETUP packet, or the status-stage ZLP which has no payload;
@@ -112,8 +112,7 @@ pub mod Ep0 {
     //> registers read the helpers' outputs.
     mod decode of Ep0ReqDecode {
         it.clock       := clock
-        it.reset       := reset
-        it.bus_reset   := bus_reset
+        it.flush       := flush
         it.st          := st
         it.dt_valid    := port.dt_take
         it.dat         := port.dat
@@ -123,8 +122,7 @@ pub mod Ep0 {
     }
     mod send of Ep0SendEngine {
         it.clock       := clock
-        it.reset       := reset
-        it.bus_reset   := bus_reset
+        it.flush       := flush
         it.st          := st
         it.tk_setup    := port.tk_setup
         it.tk_in       := port.tk_in
@@ -144,7 +142,7 @@ pub mod Ep0 {
     reg resp_req : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when port.tk_setup => false
             when (st == #RcvReq) && decode.req_acc_r => true
             when (st == #Send) && port.tk_in => true
@@ -207,7 +205,7 @@ pub mod Ep0 {
     outgoing reg dev_addr : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when (st == #WaitAck) && port.hs_ack && send.send_zlp_r && decode.pend_addr
             => decode.addr_pending
             when (st == #StatusO) && decode.sto_acc_r && decode.pend_addr => decode.addr_pending
@@ -218,7 +216,7 @@ pub mod Ep0 {
     outgoing reg configured : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when (st == #WaitAck) && port.hs_ack && send.send_zlp_r && decode.pend_cfg
             => decode.cfg_pending
             when (st == #StatusO) && decode.sto_acc_r && decode.pend_cfg => decode.cfg_pending
@@ -256,7 +254,7 @@ pub mod Ep0 {
     reg st : Ep0State {
         initial it <= #Idle
         it <= if {
-            when reset || bus_reset => #Idle
+            when flush => #Idle
             when port.tk_setup => #RcvReq
             when it == #RcvReq => mux(decode.req_acc_r, #Parse, it)
             when it == #Parse  => #Setup
@@ -304,10 +302,8 @@ pub mod Ep0 {
 mod Ep0ReqDecode {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbCore).
-    incoming reset : Bit
-    //> Bus reset strobe: flushes the request pipeline.
-    incoming bus_reset : Bit
+    //> UsbCore's flush (core reset or bus reset): flushes the request pipeline.
+    incoming flush : Bit
     //> The transfer state (usb_ep0::Ep0's FSM): the decode stages
     //> (RcvReq / Parse / Setup) gate every load here.
     incoming st : Ep0State
@@ -366,7 +362,7 @@ mod Ep0ReqDecode {
     outgoing reg req_acc_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => (st == #RcvReq) && dt_valid
             && (dt_pid == #Data0) && dt_crc_ok && (dt_len == 8w7)
         }
@@ -376,7 +372,7 @@ mod Ep0ReqDecode {
     outgoing reg sto_acc_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => (st == #StatusO) && dt_valid
             && (dt_len == 0w7) && dt_crc_ok
         }
@@ -483,7 +479,7 @@ mod Ep0ReqDecode {
     outgoing reg addr_pending : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when st == #Parse => setup->w_value[7..0]
             else => it
         }
@@ -492,7 +488,7 @@ mod Ep0ReqDecode {
     outgoing reg cfg_pending : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when st == #Parse => setup->w_value[8..0] == 0x01w8
             else => it
         }
@@ -501,7 +497,7 @@ mod Ep0ReqDecode {
     outgoing reg pend_addr : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when st == #Parse => setup->b_request == 0x05w8
             else => it
         }
@@ -510,7 +506,7 @@ mod Ep0ReqDecode {
     outgoing reg pend_cfg : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when st == #Parse => (setup->b_request == 0x09w8)
             && ((setup->w_value[8..0] == 0x01w8) || (setup->w_value[8..0] == 0w8))
             else => it
@@ -526,7 +522,7 @@ mod Ep0ReqDecode {
     outgoing reg p_action : Word[3] {
         initial it <= 0w3
         it <= if {
-            when reset || bus_reset => 0w3
+            when flush => 0w3
             when st == #Setup if {
                 when !p_valid => 0w3
                 when p_is_set_addr || p_is_set_cfg || p_is_cls => 1w3
@@ -540,7 +536,7 @@ mod Ep0ReqDecode {
     outgoing reg p_wlen0 : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when st == #Setup => w_length == 0w16
             else => it
         }
@@ -550,7 +546,7 @@ mod Ep0ReqDecode {
     outgoing reg p_desc_in : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when st == #Setup => setup->bm_request_type[7]
             else => it
         }
@@ -585,10 +581,8 @@ mod Ep0ReqDecode {
 mod Ep0SendEngine {
     //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbCore).
-    incoming reset : Bit
-    //> Bus reset strobe: flushes the send datapath.
-    incoming bus_reset : Bit
+    //> UsbCore's flush (core reset or bus reset): flushes the send datapath.
+    incoming flush : Bit
     //> The transfer state (usb_ep0::Ep0's FSM).
     incoming st : Ep0State
     //> SETUP aborts any transfer and re-initializes the datapath.
@@ -610,7 +604,7 @@ mod Ep0SendEngine {
     outgoing reg tog : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when tk_setup => false
             // data stage armed (GET_STATUS / GET_DESCRIPTOR): the
             // first device data packet is DATA1
@@ -625,7 +619,7 @@ mod Ep0SendEngine {
     outgoing reg remain : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             // GET_STATUS: at most 2 bytes
             when (st == #Arm) && (p_action == 2w3) && !p_wlen0
             => mux(p_wlen[7..0] > 2w7, 2w7, p_wlen[7..0])
@@ -642,7 +636,7 @@ mod Ep0SendEngine {
     outgoing reg send_len : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when (st == #Send) && tk_in => mux(remain > 64w7, 64w7, remain)
             when (st == #StatusI) && tk_in => 0w7
             else => it
@@ -654,7 +648,7 @@ mod Ep0SendEngine {
     outgoing reg base : Word[10] {
         initial it <= 0w10
         it <= if {
-            when reset || bus_reset => 0w10
+            when flush => 0w10
             when tk_setup => 0w10
             when (st == #Arm) && ((p_action == 2w3) || (p_action == 3w3))
             && !p_wlen0 => 0w10
@@ -669,7 +663,7 @@ mod Ep0SendEngine {
     outgoing reg sel : usb_desc_table::DescSel {
         initial it <= #Device
         it <= if {
-            when reset || bus_reset => #Device
+            when flush => #Device
             when (st == #Arm) && (p_action == 2w3) => #Status
             when (st == #Arm) && (p_action == 3w3) => p_sel
             else => it
@@ -683,7 +677,7 @@ mod Ep0SendEngine {
     outgoing reg send_zlp_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when (st == #Send) && tk_in => remain == 0w7
             when (st == #StatusI) && tk_in => true
             else => it
@@ -692,7 +686,7 @@ mod Ep0SendEngine {
     outgoing reg last_r     : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when (st == #Send) && tk_in => remain < 65w7
             when (st == #StatusI) && tk_in => false
             else => it

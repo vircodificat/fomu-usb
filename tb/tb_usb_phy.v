@@ -64,7 +64,7 @@ module tb_usb_phy;
     wire [7:0]  dt_rd_data;
     reg  [5:0]  dt_rd_addr = 6'd0;
     \usb_rx::RxPacketCore rxpkt(
-        .clock(clk), .reset(rst), .bus_reset(rx_breset),
+        .clock(clk), .flush(rst || rx_breset),
         .dt_rd_addr(dt_rd_addr), .dev_addr(dev_addr),
         .\rx.event (rx_out), .\rx.error (rx_perr),
         .pkt(pkt),

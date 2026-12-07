@@ -19,8 +19,7 @@ enum type TxOwner {
 //> cones downstream rely on.
 mod TokenClaim {
     incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
+    incoming flush : Bit
     incoming tok : usb_types::TokenFacts
     //> This endpoint's number (a constant).
     incoming endp : Word[4]
@@ -31,21 +30,21 @@ mod TokenClaim {
     outgoing reg tk_in : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => mine && (tok->pid == #In)
         }
     }
     outgoing reg tk_out : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => mine && (tok->pid == #Out)
         }
     }
     outgoing reg tk_setup : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => mine && (tok->pid == #Setup)
         }
     }
@@ -53,7 +52,7 @@ mod TokenClaim {
     outgoing reg last_out : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when tok->ours => (tok->pid == #Out) && (tok->endp == endp)
             else => it
         }
@@ -70,7 +69,7 @@ mod TokenClaim {
 pub mod EpRouter {
     incoming clock : Clock
     incoming reset : Bit
-    incoming bus_reset : Bit
+    incoming flush : Bit
     //> The decoded-packet lane and its token facts (usb_rx::RxPacketCore).
     incoming pkt : Valid[usb_types::RxPacketInfo]
     incoming tok : usb_types::TokenFacts
@@ -118,22 +117,19 @@ pub mod EpRouter {
     // ---- receive side: token claims --------------------------------------
     mod claim0 of TokenClaim {
         it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := bus_reset
+        it.flush     := flush
         it.tok       := tok
         it.endp      := 0w4
     }
     mod claim1 of TokenClaim {
         it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := bus_reset
+        it.flush     := flush
         it.tok       := tok
         it.endp      := 1w4
     }
     mod claim2 of TokenClaim {
         it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := bus_reset
+        it.flush     := flush
         it.tok       := tok
         it.endp      := 2w4
     }
@@ -160,21 +156,21 @@ pub mod EpRouter {
     reg dt_take0 : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => ep0.dt_want && dat_edge_r
         }
     }
     reg dt_take1 : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => ep1.dt_want && !ep0.dt_want && dat_edge_r
         }
     }
     reg dt_take2 : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => ep2.dt_want && !ep1.dt_want && !ep0.dt_want && dat_edge_r
         }
     }

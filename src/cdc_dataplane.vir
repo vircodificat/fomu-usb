@@ -12,8 +12,7 @@ import usb_types
 //> for the loader to snapshot.
 pub mod CdcDataPlane {
     incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
+    incoming flush : Bit
     //> 1-clock pulse: the serial endpoint accepted the OUT packet now
     //> on the lane (cdc_bulk_ep::CdcBulkEp's accept); move its payload from
     //> the rx packet RAM into the rx FIFO.
@@ -34,7 +33,7 @@ pub mod CdcDataPlane {
     //> consumer drains at its own pace.
     mod rxfifo of lib_fifo::Fifo64 {
         it.clock   := clock
-        it.reset   := reset || bus_reset
+        it.reset   := flush
         it.wr_en   := rx_push_run_d
         it.wr_data := dt_rd_data
         it.rd_en   := rx_pop_d
@@ -42,7 +41,7 @@ pub mod CdcDataPlane {
     //> Queues bytes for the host; the snapshot loader pops its head.
     mod txfifo of lib_fifo::Fifo16Fwft {
         it.clock   := clock
-        it.reset   := reset || bus_reset
+        it.reset   := flush
         it.wr_en   := txfifo_wr_d
         it.wr_data := tx_byte_d
         it.rd_en   := tx_pop
@@ -83,7 +82,7 @@ pub mod CdcDataPlane {
     reg tx_nonempty_r    : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => !txfifo.empty
         }
     }
@@ -97,28 +96,28 @@ pub mod CdcDataPlane {
     reg rx_pop_d : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => !rxfifo.empty && !(rxfifo.count == 1w7 && it) && rx.ready
         }
     }
     reg rx_valid_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => rx_pop_d
         }
     }
     reg rx_data : Word[8] {
         initial it <= 0w8
         it <= if {
-            when reset || bus_reset => it
+            when flush => it
             else => rxfifo.rd_data
         }
     }
     reg rx_valid : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => rx_valid_r
         }
     }
@@ -133,7 +132,7 @@ pub mod CdcDataPlane {
     reg rx_push_run   : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when ser_accept => (dt_len != 0w7) && !rxfifo.full
             when it         => any(push_rem[7..1])
             else => it
@@ -142,14 +141,14 @@ pub mod CdcDataPlane {
     reg rx_push_run_d : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => rx_push_run
         }
     }
     outgoing reg push_i : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when ser_accept => 0w7
             when rx_push_run => it + 1w7
             else => it
@@ -158,7 +157,7 @@ pub mod CdcDataPlane {
     reg push_rem        : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when ser_accept => dt_len
             when rx_push_run => it - 1w7
             else => it
@@ -182,8 +181,7 @@ pub mod CdcDataPlane {
 //> packet is retransmitted from the same snapshot.
 pub mod SnapshotLoader {
     incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
+    incoming flush : Bit
     //> 1-clock pulse: snapshot this many bytes off the FIFO head
     //> (cdc_bulk_ep::CdcBulkEp's snap_load).
     incoming load : Valid[Word[7]]
@@ -215,7 +213,7 @@ pub mod SnapshotLoader {
     outgoing reg load_run : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when arm_fresh => tx_len != 0w7
             when it        => any(rem[7..1])
             else => it
@@ -224,7 +222,7 @@ pub mod SnapshotLoader {
     reg li : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when arm_fresh => 0w7
             when load_run => it + 1w7
             else => it
@@ -233,7 +231,7 @@ pub mod SnapshotLoader {
     reg rem : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when arm_fresh => tx_len
             when load_run => it - 1w7
             else => it
@@ -244,7 +242,7 @@ pub mod SnapshotLoader {
     //> data.
     mod snapram of lib_bram::Bram256x8 {
         it.clock := clock
-        it.we    := load_run && !arm_fresh && !(reset || bus_reset) && !li[6]
+        it.we    := load_run && !arm_fresh && !flush && !li[6]
         it.wa    := word(0w1, li)
         it.wd    := fifo_head
         it.ra    := word(0w1, rd_addr)

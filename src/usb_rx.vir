@@ -23,8 +23,7 @@ enum type RxPktState {
 //> SOP.  No strobes anywhere.
 pub mod RxPacketCore {
     incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
+    incoming flush : Bit
     incoming dt_rd_addr : Word[6]
     //> The device address (owned by usb_ep0::Ep0): the token match is
     //> decoded ONCE here, next to the lane registers, and re-driven as
@@ -80,7 +79,7 @@ pub mod RxPacketCore {
     reg ram_write_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => dt_wr && !bc[6]
         }
     }
@@ -91,21 +90,21 @@ pub mod RxPacketCore {
     reg head_shift_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => dt_wr && (bc < 8w7)
         }
     }
 
     mod crc5 of usb_crc::Crc5 {
         it.clock   := clock
-        it.reset   := sop || reset || bus_reset
+        it.reset   := sop || flush
         it.advance := bit_valid && (st == #Body) && !sec
         && (nb >= 8w5) && (nb < 24w5)
         it.din     := bit_i
     }
     mod crc16 of usb_crc::Crc16 {
         it.clock := clock
-        it.reset := sop || reset || bus_reset
+        it.reset := sop || flush
         it.adv   := bit_valid && (st == #Body) && sec
         it.din   := bit_i
     }
@@ -113,14 +112,14 @@ pub mod RxPacketCore {
     reg crc5_res_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => crc5.crc == 12w5
         }
     }
     reg crc16_res_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => crc16.crc == 0x800dw16
         }
     }
@@ -128,7 +127,7 @@ pub mod RxPacketCore {
     reg st : RxPktState {
         initial it <= #Idle
         it <= if {
-            when reset || bus_reset => #Idle
+            when flush => #Idle
             when sop             => #Sync
             when eop             => #Idle
             when bit_valid && !pkt_err => mux(it == #Sync && nb == 7w5, #Body, it)
@@ -139,7 +138,7 @@ pub mod RxPacketCore {
     reg nb : Word[5] {
         initial it <= 0w5
         it <= if {
-            when reset || bus_reset => 0w5
+            when flush => 0w5
             when sop             => 0w5
             when bit_valid && !pkt_err match st {
                 with #Sync => mux(it == 7w5, 0w5, it + 1w5)
@@ -157,7 +156,7 @@ pub mod RxPacketCore {
     reg n3 : Word[3] {
         initial it <= 0w3
         it <= if {
-            when reset || bus_reset => 0w3
+            when flush => 0w3
             when sop             => 0w3
             when bit_valid && !pkt_err match st {
                 with #Sync => mux(nb == 7w5, 0w3, it)
@@ -173,7 +172,7 @@ pub mod RxPacketCore {
     reg pid_r : Word[8] {
         initial it <= 0w8
         it <= if {
-            when reset || bus_reset => 0w8
+            when flush => 0w8
             when sop             => 0w8
             when bit_valid && !pkt_err
             && (st == #Body) && !sec && (nb < 8w5) => pid_new
@@ -184,7 +183,7 @@ pub mod RxPacketCore {
     reg tk_sh : Word[11] {
         initial it <= 0w11
         it <= if {
-            when reset || bus_reset => 0w11
+            when flush => 0w11
             when sop             => 0w11
             when bit_valid && !pkt_err
             && (st == #Body) && !sec
@@ -196,7 +195,7 @@ pub mod RxPacketCore {
     reg bshift : Word[8] {
         initial it <= 0w8
         it <= if {
-            when reset || bus_reset => 0w8
+            when flush => 0w8
             when sop             => 0w8
             when bit_valid && !pkt_err
             && (st == #Body) && sec => word(bit_i, it[8..1])
@@ -207,7 +206,7 @@ pub mod RxPacketCore {
     reg bc : Word[7] {
         initial it <= 0w7
         it <= if {
-            when reset || bus_reset => 0w7
+            when flush => 0w7
             when sop             => 0w7
             when bit_valid && !pkt_err
             && (st == #Body) && sec && (n3 == 7w3) => it + 1w7
@@ -218,7 +217,7 @@ pub mod RxPacketCore {
     reg sec : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when bit_valid && !pkt_err
             && (st == #Body) && !it && (nb == 7w5)
@@ -230,7 +229,7 @@ pub mod RxPacketCore {
     reg q_pid_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when bit_valid => !bad && !pkt_err && (st == #Body) && !sec
             else => it
@@ -239,7 +238,7 @@ pub mod RxPacketCore {
     reg q_dat_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when bit_valid => !bad && !pkt_err && (st == #Body) && sec
             else => it
@@ -266,14 +265,14 @@ pub mod RxPacketCore {
     reg bc_is_66_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => (bc[7..3] == 4w4) && (bc[3..0] == 2w3)
         }
     }
     reg pid_bad_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => bit_valid && (st == #Body) && !sec && (nb == 7w5)
             && !pid_new_complement_ok
         }
@@ -281,7 +280,7 @@ pub mod RxPacketCore {
     reg bc66_hit_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             else => bit_valid && (st == #Body) && sec
             && (n3 == 7w3) && (bc == 66w7)
         }
@@ -289,7 +288,7 @@ pub mod RxPacketCore {
     reg bad : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop              => false
             else => it || (bit_valid && pkt_err) || pid_bad_r || bc66_hit_r
         }
@@ -298,7 +297,7 @@ pub mod RxPacketCore {
     reg tok_cap : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when eop             => false
             when bit_valid => q_pid_r && !pkt_err
@@ -309,7 +308,7 @@ pub mod RxPacketCore {
     reg sof_cap : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when eop             => false
             when bit_valid => q_pid_r && !pkt_err
@@ -320,7 +319,7 @@ pub mod RxPacketCore {
     reg hs_cap : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when eop             => false
             when bit_valid => q_pid_r && !pkt_err
@@ -333,7 +332,7 @@ pub mod RxPacketCore {
     reg dat_cap : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => false
             when eop             => false
             when bit_valid => q_dat_r && !pkt_err && (n3 == 7w3) && dat_bc_ok_r
@@ -343,7 +342,7 @@ pub mod RxPacketCore {
     reg dat_bc_ok_r : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset => false
+            when flush => false
             when sop             => it
             when bit_valid => (bc != 0w7) && !bc_is_66_r
             else => it
@@ -388,7 +387,7 @@ pub mod RxPacketCore {
     outgoing reg pkt : Valid[usb_types::RxPacketInfo] {
         initial it <= @Invalid()
         it <= if {
-            when reset || bus_reset => @Invalid()
+            when flush => @Invalid()
             when sop                => @Invalid()
             when eop && tok_cap => @Valid(@Token(${
                 pid=cast(pid_r[4..0]),
@@ -451,7 +450,7 @@ pub mod RxPacketCore {
     outgoing reg dt_head : Word[64] {
         initial it <= 0w64
         it <= if {
-            when reset || bus_reset => 0w64
+            when flush => 0w64
             when head_shift_r => word(bshift, it[64..8])
             else => it
         }
