@@ -98,8 +98,7 @@ pub mod CdcDataPlane {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            else => !rxfifo.empty && !(rxfifo.count == 1w7 && it)
-            && (txfifo.count < 13w7) && rx.ready
+            else => !rxfifo.empty && !(rxfifo.count == 1w7 && it) && rx.ready
         }
     }
     reg rx_valid_r : Bit {
