@@ -774,9 +774,8 @@ pub mod Serial {
     //> Tx FIFO fill (arm sizing: a fresh packet takes all of it; see
     //> SerialInData).
     incoming txfifo_count : Word[7]
-    //> 1: the whole OUT packet fits the rx FIFO (core-side add+compare;
-    //> consumed one clock after arrival by endpoint::SerialOutData's
-    //> registered accept/reject).
+    //> 1: the whole OUT packet fits the rx FIFO (registered in
+    //> mem::UsbByteStream).
     incoming rx_room : Bit
 
     //> Endpoint 1's connection to the core (usb_router::EpRouter).
@@ -944,7 +943,8 @@ mod SerialOutData {
     //> The accepted data record (decoded from the broadcast lane by
     //> endpoint::Serial).
     incoming dat : usb_types::DataRec
-    //> 1: the whole OUT packet fits the rx FIFO (core-side add+compare).
+    //> 1: the whole OUT packet fits the rx FIFO (registered in
+    //> mem::UsbByteStream).
     incoming rx_room : Bit
 
     wire dt        : usb_types::DataRec {

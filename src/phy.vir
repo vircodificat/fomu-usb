@@ -116,6 +116,20 @@ enum type TxPhyState {
     EopJ
 }
 
+//> What TxPhy's current clock does at a bit edge.  Exactly one value
+//> per clock, so it replaces a family of mutually exclusive
+//> `state && edge_strobe && condition` wires.
+enum type TxEdge {
+    NoEdge      // not a bit edge
+    GuardEnd    // guard -> data: the packet's first raw bit
+    RawBit      // a Data bit time ends: consume + encode the raw bit
+    StuffBit    // a Data bit time ends on a stuffed 0: encode it, consume nothing
+    PacketEnd   // Data ends (raw bits exhausted): -> SE0
+    Se0Step     // the EOP's first SE0 bit time ends
+    Se0End      // the EOP's second SE0 bit time ends: -> J
+    EopEnd      // the EOP's J bit time ends: release the bus
+}
+
 //> (USB 2.0 §7.1.10: SYNC = 3 KJ pairs + 2 K's = 8 symbols;
 //> §7.1.7.4.1: SOP = Idle->K, EOP = SE0 for 2 bit times then J)
 mod RxPhy {
@@ -353,7 +367,7 @@ mod TxPhy {
     //> pattern's leading 0) and at the final clock of every
     //> non-stuffed Data bit time.
     server socket tx of TxBitStream {
-        it.ready   := state == #Idle
+        it.ready   := in_idle
         it.consume := consume
         it.done    := done_r
     }
@@ -370,11 +384,11 @@ mod TxPhy {
     //> level.  Decode of nrzi_encoder.level -- the electrical half of
     //> the NRZI transform, kept here with the SE0/oe sequencing.
     outgoing dp : Bit {
-        it := (state != #Eop0) && !nrzi_encoder.level
+        it := !in_eop0 && !nrzi_encoder.level
     }
     //> D- drive level (ditto).
     outgoing dn : Bit {
-        it := (state != #Eop0) && nrzi_encoder.level
+        it := !in_eop0 && nrzi_encoder.level
     }
     //> Output enable: drive the pads (SB_IO OUTPUT_ENABLE via
     //> UsbPads).  Raised entering Data, dropped at the EOP's last bit
@@ -406,7 +420,7 @@ mod TxPhy {
     mod nrzi_encoder of nrzi::NrziEncoder {
         it.clock      := clock
         it.reset      := reset
-        it.tick       := guard_last || (data_bit_end && (stuffer.stuff_next || raw_valid))
+        it.tick       := edge_guard_end || edge_raw_bit || edge_stuff_bit
         it.encode_bit := if {
             when stuffer.stuff_next => false
             else match tx.raw_bit {
@@ -414,24 +428,24 @@ mod TxPhy {
                 with @Invalid() => dontcare
             }
         }
-        it.to_j       := (state == #Eop0) && bit_end_r && (eop_count == 1w3)
+        it.to_j       := edge_se0_end
     }
 
     //> The guard-to-data transition edge: the start of the packet on
     //> the wire (bit time 0's J->K sync transition).
     wire guard_last : Bit {
-        it := (state == #Guard) && guard_last_r
+        it := edge_guard_end
     }
     //> The final clock of a Data bit time (stuffed or not).
     wire data_bit_end : Bit {
-        it := (state == #Data) && bit_end_r
+        it := edge_raw_bit || edge_stuff_bit || edge_packet_end
     }
     //> A raw bit is consumed at this edge (TxPacket advances on it):
     //> the guard->data edge takes the packet's first raw bit, and the
     //> final clock of every non-stuffed Data bit time takes the next
     //> one (a stuffed bit time consumes no raw bit).
     wire consume : Bit {
-        it := guard_last || (data_bit_end && !stuffer.stuff_next && raw_valid)
+        it := edge_guard_end || edge_raw_bit
     }
     //> The edge that ends Data: no raw bits remain after this one
     //> (the tag went @Invalid) and this bit time is not itself a
@@ -439,7 +453,7 @@ mod TxPhy {
     //> six, the stuffed 0 goes out first and Data ends one bit time
     //> later.
     wire packet_end : Bit {
-        it := data_bit_end && !stuffer.stuff_next && !raw_valid
+        it := edge_packet_end
     }
 
     // ---- decision flags, registered one clock ahead --------------------
@@ -456,12 +470,64 @@ mod TxPhy {
     reg bit_end_r : Bit {
         initial it <= false
     }
+    //> The decision the next bit edge makes, REGISTERED one clock ahead
+    //> (in the clock that sets guard_last_r / bit_end_r, so it is
+    //> non-#NoEdge in exactly their clock).  Every input is stable
+    //> across that clock: `state`, `stuff_next` and `eop_count` only
+    //> change at edges, and the raw-bit tag settles by phase 1 after a
+    //> consume.  The edge's enables then read one register instead of
+    //> the state/stuff/raw-bit cone (48 MHz timing).
+    reg edge_r : TxEdge {
+        initial it <= #NoEdge
+    }
+
+    // Single-bit decodes of the one-hot `state` and `edge_r`: an enum
+    // `==` or `match` compiles to a full-width compare (48 MHz timing).
+    wire state_bits : Word[5] {
+        it := cast(state)
+    }
+    wire in_idle : Bit {
+        it := state_bits[0]
+    }
+    wire in_guard : Bit {
+        it := state_bits[1]
+    }
+    wire in_data : Bit {
+        it := state_bits[2]
+    }
+    wire in_eop0 : Bit {
+        it := state_bits[3]
+    }
+    wire in_eopj : Bit {
+        it := state_bits[4]
+    }
+    wire edge_bits : Word[8] {
+        it := cast(edge_r)
+    }
+    wire edge_guard_end : Bit {
+        it := edge_bits[1]
+    }
+    wire edge_raw_bit : Bit {
+        it := edge_bits[2]
+    }
+    wire edge_stuff_bit : Bit {
+        it := edge_bits[3]
+    }
+    wire edge_packet_end : Bit {
+        it := edge_bits[4]
+    }
+    wire edge_se0_step : Bit {
+        it := edge_bits[5]
+    }
+    wire edge_se0_end : Bit {
+        it := edge_bits[6]
+    }
 
     // ---- the engine ----------------------------------------------------
 
     //> FSM: Idle (bus released, waiting for the start strobe) ->
-    //> Guard (8 clks = 2 bit times inter-packet guard, bus still
-    //> released) -> Data (the bit-time engine) -> Eop0 (SE0, 2 bit
+    //> Guard (7 clks, + 1 for the router's registered start = 2 bit
+    //> times inter-packet guard, bus still released) -> Data (the bit-time engine) -> Eop0 (SE0, 2 bit
     //> times) -> EopJ (J for the last bit time, then release) ->
     //> Idle.
     //> (USB 2.0 §7.1.18.1: >= 2 bit times inter-packet delay;
@@ -474,7 +540,7 @@ mod TxPhy {
     reg bit_phase : Word[2] {
         initial it <= 0w2
     }
-    //> Guard clock counter (8 clks = 2 bit times of released bus between packets).
+    //> Guard clock counter (counts 1..7).
     reg guard_count : Word[3] {
         initial it <= 0w3
     }
@@ -501,30 +567,36 @@ mod TxPhy {
             done_r        <= false
             guard_last_r  <= false
             bit_end_r     <= false
+            edge_r        <= #NoEdge
         }
         else {
-            guard_last_r <= match state {
-                with #Guard => guard_count == 6w3
-                else        => false
+            edge_r <= if {
+                when in_guard => mux(guard_count == 6w3, #GuardEnd, #NoEdge)
+                when in_data  => if {
+                    when bit_phase != 2w2   => #NoEdge
+                    when stuffer.stuff_next => #StuffBit
+                    when raw_valid          => #RawBit
+                    else                    => #PacketEnd
+                }
+                when in_eop0  => if {
+                    when bit_phase != 2w2   => #NoEdge
+                    when eop_count == 1w3   => #Se0End
+                    else                    => #Se0Step
+                }
+                when in_eopj  => mux(bit_phase == 2w2, #EopEnd, #NoEdge)
+                else          => #NoEdge
             }
-            bit_end_r <= match state {
-                with #Data => bit_phase == 2w2
-                with #Eop0 => bit_phase == 2w2
-                with #EopJ => bit_phase == 2w2
-                else       => false
-            }
-            done_r <= match state {
-                with #EopJ => bit_end_r
-                else       => false
-            }
-            match state {
-                with #Idle if {
+            guard_last_r <= in_guard && (guard_count == 6w3)
+            bit_end_r <= (in_data || in_eop0 || in_eopj) && (bit_phase == 2w2)
+            done_r <= in_eopj && bit_end_r
+            if {
+                when in_idle if {
                     when tx.start {
                         state       <= #Guard
-                        guard_count <= 0w3
+                        guard_count <= 1w3
                     }
                 }
-                with #Guard if {
+                when in_guard if {
                     when guard_last_r {
                         state         <= #Data
                         bit_phase     <= 0w2
@@ -534,7 +606,7 @@ mod TxPhy {
                         guard_count <= guard_count + 1w3
                     }
                 }
-                with #Data if {
+                when in_data if {
                     when packet_end {
                         state     <= #Eop0
                         eop_count <= 0w3
@@ -547,12 +619,12 @@ mod TxPhy {
                         bit_phase <= bit_phase + 1w2
                     }
                 }
-                with #Eop0 if {
-                    when bit_end_r && (eop_count == 1w3) {
+                when in_eop0 if {
+                    when edge_se0_end {
                         state     <= #EopJ
                         bit_phase <= 0w2
                     }
-                    when bit_end_r && (eop_count != 1w3) {
+                    when edge_se0_step {
                         eop_count <= eop_count + 1w3
                         bit_phase <= 0w2
                     }
@@ -560,7 +632,7 @@ mod TxPhy {
                         bit_phase <= bit_phase + 1w2
                     }
                 }
-                with #EopJ if {
+                when in_eopj if {
                     when bit_end_r {
                         state         <= #Idle
                         output_enable <= false

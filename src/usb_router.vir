@@ -230,11 +230,15 @@ pub mod EpRouter {
     }
     //> The winning response: EP0 > EP1 > EP2.  Responses answer tokens,
     //> one token at a time, so in practice they never coincide.
-    outgoing tx_start : Valid[usb_types::TxRec] {
-        it := if {
-            when req0 => ep0.resp
-            when req1 => ep1.resp
-            else      => ep2.resp
+    //> Registered for timing; phy::TxPhy's guard is a clock shorter
+    //> to compensate.
+    outgoing reg tx_start : Valid[usb_types::TxRec] {
+        initial it <= @Invalid()
+        it <= if {
+            when reset => @Invalid()
+            when req0  => ep0.resp
+            when req1  => ep1.resp
+            else       => ep2.resp
         }
     }
 

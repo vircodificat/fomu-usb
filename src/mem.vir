@@ -284,7 +284,10 @@ pub mod UsbByteStream {
     wire rx_sum : Word[8] {
         it := word(0w1, rxfifo.count) + word(0w1, dt_len)
     }
-    outgoing rx_room_ok : Bit dependson dat {
-        it := rx_sum <= 64w8
+    //> Registered for timing; one clock stale is conservative (the
+    //> rx FIFO count can only fall while `dat` is held).
+    outgoing reg rx_room_ok : Bit {
+        initial it <= false
+        it <= rx_sum <= 64w8
     }
 }
