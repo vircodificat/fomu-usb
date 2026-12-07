@@ -310,27 +310,4 @@ pub mod UsbByteStream {
     outgoing rx_room_ok : Bit dependson pkt {
         it := rx_sum <= 64w8
     }
-
-    reg rx_led_count : Word[23] {
-        initial it <= 0w23
-        it <= if {
-            when rx_valid    => 0x7f_ffffw23
-            when it != 0w23  => it - 1w23
-            else => it
-        }
-    }
-    reg tx_led_count : Word[23] {
-        initial it <= 0w23
-        it <= if {
-            when tx_push     => 0x7f_ffffw23
-            when it != 0w23  => it - 1w23
-            else => it
-        }
-    }
-    outgoing rxing : Bit {
-        it := rx_led_count != 0w23
-    }
-    outgoing txing : Bit {
-        it := tx_led_count != 0w23
-    }
 }

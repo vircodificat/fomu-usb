@@ -4,10 +4,10 @@
 //
 // Instantiates the post-split pieces directly (with sb_io_sim for the
 // pads), mirroring export mod Top in src/top.vir: the POR
-// (\usb::UsbPor -- a plain Virdant mod whose ~175 ms count is
+// (\board_por::PowerOnReset -- a plain Virdant mod whose ~175 ms count is
 // inlined, so this sim eats the full 8.4M-cycle attach delay), the
 // Virdant USB controller (the generated build/usb.sv
-// \usb::UsbController), and the ext SB_IO pad pair (\usb::UsbPads,
+// \usb::UsbController), and the ext SB_IO pad pair (\board_pads::UsbPads,
 // ext/usb_pads.sv -- the only `inout` in the design).  The Virdant
 // platform wrapper (the generated build/top.sv `module Top`) ties
 // usb_dp_pu/led_* constant and has no parameters, so the full-device
@@ -44,7 +44,7 @@ module tb_usb_serial;
     // post-split topology of export mod Top in src/top.vir.
     // ------------------------------------------------------------------
     wire por_done;
-    \usb::PowerOnReset por(
+    \board_por::PowerOnReset por(
         .clock(clk), .done(por_done));
 
     wire usb_dp_pu = por_done;    // wired at the top in src/top.vir
@@ -65,19 +65,18 @@ module tb_usb_serial;
     \usb::UsbController dut(
         .clock(clk),
         .por_done(por_done),
-        .rxing(rxing), .txing(txing),
         .\rx.data  (usb_rx_data),
         .\rx.ready (usb_rx_ready),
         .\tx.data  (usb_tx_data),
         .\tx.ready (usb_tx_ready),
         // pad-facing side: the UsbTxRx socket channels (flattened to
-        // escaped \usb.* ports), wired to \usb::UsbPads below, as
+        // escaped \usb.* ports), wired to \board_pads::UsbPads below, as
         // src/top.vir bulk-connects them)
         .\usb.dp_tx         (dp_tx), .\usb.dn_tx         (dn_tx),
         .\usb.output_enable (output_enable),
         .\usb.dp_rx         (dp_rx), .\usb.dn_rx         (dn_rx));
 
-    \usb::UsbPads pads(
+    \board_pads::UsbPads pads(
         .usb_dp(usb_dp), .usb_dn(usb_dn),
         .\usb.dp_tx         (dp_tx), .\usb.dn_tx         (dn_tx),
         .\usb.output_enable (output_enable),
@@ -100,6 +99,13 @@ module tb_usb_serial;
         .rxd         (uart_rxd)
     );
     assign uart_rxd = uart_txd;   // the loopback jumper (uart_rx_line)
+
+    // The activity LEDs, fed from the byte pipes' @Valid tags exactly
+    // as src/top.vir feeds them.
+    \board_pads::ActivityLed rx_led(
+        .clock(clk), .pulse(usb_rx_data[1:0] == 2'b10), .active(rxing));
+    \board_pads::ActivityLed tx_led(
+        .clock(clk), .pulse(usb_tx_data[1:0] == 2'b10), .active(txing));
 
     usb_host_bfm host(.clk(clk), .usb_dp(usb_dp), .usb_dn(usb_dn));
 
@@ -756,7 +762,7 @@ module tb_usb_serial;
     // Instrumentation: monitor the core's RX packet CRC and length
     // --------------------------------------------------------------
     always @(posedge clk) begin
-        // The data record lives on the Valid[usb::RxPacketInfo] lane
+        // The data record lives on the Valid[usb_types::RxPacketInfo] lane
         // (rxpacket.pkt, level not pulsed; union variants pack from the
         // MSB: data variant = pid[8:5], len[15:9], crc_ok[16] -- same
         // layout tb_usb_phy.v decodes); the old flat dt_* wires are gone.

@@ -1,4 +1,6 @@
 import ice40
+import board_pads
+import board_por
 import echo
 import usb
 
@@ -17,17 +19,18 @@ pub mod Top for ice40::Fomu {
 
     outgoing led_red   : Bit
     outgoing led_green : Bit
-    outgoing led_blue  : Bit
+    outgoing led_blue  : Bit {
+        it := true
+    }
 
     // Power-on reset
-    mod por of usb::PowerOnReset {
+    mod por of board_por::PowerOnReset {
         it.clock := clock
     }
 
     //> Drop down into Verilog to split USB D+ and D-
     //> into two unidirectional pairs (via a UsbTxRx socket).
-    //> This is needed until Virdant supports buses.
-    mod pads of usb::UsbPads {
+    mod pads of board_pads::UsbPads {
         usb_dp := it.usb_dp
         usb_dn := it.usb_dn
 
@@ -42,11 +45,6 @@ pub mod Top for ice40::Fomu {
     mod usb_controller of usb::UsbController {
         it.clock    := clock
         it.por_done := por.done
-
-        // The LEDs to indicate the USB activity
-        led_red   := !it.rxing
-        led_green := !it.txing
-        led_blue  := true
     }
 
     //> The echo server: the byte-level consumer of the USB core.
@@ -57,6 +55,25 @@ pub mod Top for ice40::Fomu {
 
         it.usb_rx         :=: usb_controller.rx
         usb_controller.tx :=: it.usb_tx
+    }
+
+    // The LEDs indicate USB activity: red per byte from the host,
+    // green per byte to the host (active low).
+    mod rx_led of board_pads::ActivityLed {
+        it.clock := clock
+        it.pulse := match usb_controller.rx.data {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+        led_red := !it.active
+    }
+    mod tx_led of board_pads::ActivityLed {
+        it.clock := clock
+        it.pulse := match echo.usb_tx.data {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+        led_green := !it.active
     }
 
     // used for latency relaxation

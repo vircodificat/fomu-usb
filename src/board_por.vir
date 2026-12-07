@@ -1,0 +1,25 @@
+//! Board-level power-on reset for the Fomu (48 MHz clock).
+
+//> `PowerOnReset` holds the USB core in reset, and the D+ pull-up off,
+//> for ~175 ms after configuration (8_400_000 clocks at 48 MHz), then
+//> raises `done` and holds it.  The host only starts enumerating once it
+//> sees the pull-up, so the core is out of reset before the first
+//> packet arrives.  Board policy: the count is only right at 48 MHz.
+pub mod PowerOnReset {
+    incoming clock : Clock
+    outgoing reg done : Bit {
+        initial it <= false
+        it <= if {
+            when count >= 8_400_000 => true
+            else                    => it
+        }
+    }
+
+    reg count : Word[24] {
+        initial it <= 0
+        it <= if {
+            when !done && (it < 8_400_000) => it + 1
+            else                           => it
+        }
+    }
+}

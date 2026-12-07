@@ -1,0 +1,35 @@
+//! Board-level I/O for the Fomu: the USB pad cells and the activity
+//! LED pulse stretchers.
+
+import usb_types
+
+//> The USB D+/D- pad pair (two iCE40 SB_IO tristate cells, body in
+//> ext/usb_pads.sv): the design's only bidirectional nets.  Splits the
+//> physical pins into the unidirectional usb_types::UsbTxRx socket.
+//> This is needed until Virdant supports buses.
+pub ext mod UsbPads {
+    outgoing usb_dp : Bit
+    outgoing usb_dn : Bit
+    server socket usb of usb_types::UsbTxRx
+}
+
+//> `ActivityLed` stretches 1-clock activity pulses into a visible LED
+//> blink: `active` is high for 0x7f_ffff clocks (~175 ms at 48 MHz)
+//> after the last `pulse`.
+pub mod ActivityLed {
+    incoming clock : Clock
+    incoming pulse : Bit
+
+    outgoing active : Bit {
+        it := count != 0w23
+    }
+
+    reg count : Word[23] {
+        initial it <= 0w23
+        it <= if {
+            when pulse      => 0x7f_ffffw23
+            when it != 0w23 => it - 1w23
+            else            => it
+        }
+    }
+}

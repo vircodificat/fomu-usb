@@ -5,34 +5,6 @@ import rx
 import tx
 import usb_types
 
-pub ext mod UsbPads {
-    outgoing usb_dp : Bit
-    outgoing usb_dn : Bit
-    server socket usb of usb_types::UsbTxRx
-}
-
-//> `PowerOnReset` gates the rest of the design off until the FPGA fabric and
-//> USB PHY have fully stabilized after configuration, releasing `done` only
-//> after a fixed settle delay so downstream logic never sees glitchy state.
-pub mod PowerOnReset {
-    incoming clock : Clock
-    outgoing reg done : Bit {
-        initial it <= false
-        it <= if {
-            when count >= 8_400_000 => true
-            else                    => it
-        }
-    }
-
-    reg count : Word[24] {
-        initial it <= 0
-        it <= if {
-            when !done && (it < 8_400_000) => it + 1
-            else                           => it
-        }
-    }
-}
-
 //> `UsbDataArbiter` resolves the one shared-resource decision left in the
 //> receive path: who ACCEPTS an incoming DATA packet.  Endpoints claim
 //> their own tokens off the broadcast lane and state their appetite via
@@ -144,13 +116,6 @@ mod UsbUart {
 
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]
-
-    outgoing rxing : Bit {
-        it := bytestream.rxing
-    }
-    outgoing txing : Bit {
-        it := bytestream.txing
-    }
 
     mod usbphy of phy::Phy {
         it.clock := clock
@@ -328,9 +293,6 @@ pub mod UsbController {
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]
 
-    outgoing rxing : Bit
-    outgoing txing : Bit
-
     reg core_reset : Bit {
         initial it <= true
         it <= !por_done
@@ -342,8 +304,5 @@ pub mod UsbController {
         usb :=: it.usb
         rx :=: it.rx
         tx :=: it.tx
-
-        rxing := it.rxing
-        txing := it.txing
     }
 }

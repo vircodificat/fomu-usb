@@ -1,15 +1,16 @@
-// UsbPads -- ext body of usb::UsbPads (src/usb.vir): the design's only
-// bidirectional nets.  Two iCE40 SB_IO tristate pad cells (PIN_TYPE
-// 6'b101001), exactly the lowering migen performs for a 1-bit Tristate
-// on iCE40 (migen/build/lattice/common.py, LatticeiCE40TristateImpl:
+// UsbPads -- ext body of board_pads::UsbPads (src/board_pads.vir): the
+// design's only bidirectional nets.  Two iCE40 SB_IO tristate pad cells
+// (PIN_TYPE 6'b101001), exactly the lowering migen performs for a 1-bit
+// Tristate on iCE40 (migen/build/lattice/common.py,
+// LatticeiCE40TristateImpl:
 //   Instance("SB_IO", p_PIN_TYPE=0b101001, io_PACKAGE_PIN=io,
 //            i_OUTPUT_ENABLE=oe, i_D_OUT_0=o, o_D_IN_0=i))
 // No clock, no reset, no state: pure pad plumbing.  Everything around
-// this -- the POR (usb::UsbPor), the D+ pull-up enable (usb_dp_pu,
-// driven by the POR in src/top.vir), the USB core itself -- is
-// unidirectional and lives in Virdant (src/usb.vir, src/top.vir).
+// this -- the POR (board_por::PowerOnReset), the D+ pull-up enable
+// (usb_dp_pu, driven by the POR in src/top.vir), the USB core itself --
+// is unidirectional and lives in Virdant.
 //
-// Port contract note: the Virdant ext mod declaration (src/usb.vir)
+// Port contract note: the Virdant ext mod declaration (src/board_pads.vir)
 // types the pad side `outgoing Bit` because Virdant cannot express a
 // bidirectional pad; the `inout` below is the Verilog-side plumbing
 // that gets the SB_IO PACKAGE_PIN nets out to the Top ports (wired in
@@ -19,11 +20,11 @@
 // boundary.
 `timescale 1ns/1ps
 
-module \usb::UsbPads (
+module \board_pads::UsbPads (
     // Pad side: the physical USB wires (PCF pins A1/A2).
     inout  wire usb_dp,
     inout  wire usb_dn,
-    // Core side, into the pads (the usb::UsbTxRx socket channels,
+    // Core side, into the pads (the usb_types::UsbTxRx socket channels,
     // flattened by vir into escaped \usb.* port names).
     input  wire \usb.dp_tx ,         // D+ drive level (valid while output_enable)
     input  wire \usb.dn_tx ,         // D- drive level (valid while output_enable)
