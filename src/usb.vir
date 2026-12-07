@@ -289,7 +289,6 @@ mod UsbUart {
         it.tx_nonempty  := bytestream.tx_nonempty
         it.txfifo_count := bytestream.tx_count
         it.rx_room      := bytestream.rx_room_ok
-        it.tx_room      := bytestream.tx_room
     }
 
     mod datarbiter of UsbDataArbiter {
@@ -318,7 +317,7 @@ mod UsbUart {
         it.ser_len    := serial.resp_len
         it.ep2_tk_in  := datarbiter.ep2_tk_in
         it.ep2_tk_out := datarbiter.ep2_tk_out
-        it.tx_done    := usbphy.tx.done
+        it.tx_done    := txpacket.done
     }
 
     mod loader of tx::UsbSnapshotLoader {

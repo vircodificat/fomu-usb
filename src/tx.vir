@@ -26,7 +26,13 @@ pub mod TxPacket {
             when raw_bit_valid => @Valid(raw_bit_r)
             else               => @Invalid()
         }
-        unused it.done
+    }
+
+    //> 1-clock pulse: the packet in flight has left the wire (the
+    //> serializer released the bus).  Forwarded from the tx socket's
+    //> `done`, so the arbiter only talks to the packetizer.
+    outgoing done : Bit {
+        it := tx.done
     }
 
     client socket fetch of usb::FetchRequest {
@@ -230,18 +236,6 @@ pub mod UsbArbiter {
             }
             when tx_done => #None
             else => it
-        }
-    }
-    //> The last responder to actually own a transmission: the ACK of the
-    //> packet the host just received belongs to whoever transmitted it.
-    outgoing reg last_resp_owner : usb::TxOwner {
-        initial it <= #None
-        it <= if {
-            when reset => #None
-            else => match tx_owner {
-                with #None => it
-                else       => tx_owner
-            }
         }
     }
     outgoing tx_start : Valid[usb::TxRec] dependson ep0_req, ep0_pid, ep0_len, ser_req, ser_pid, ser_len {

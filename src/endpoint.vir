@@ -512,16 +512,6 @@ mod Ep0ReqDecode {
             else => it
         }
     }
-    //> GET_DESCRIPTOR with a valid select (computed but not read:
-    //> the Arm action tree treats GET_DESCRIPTOR as the fall-through
-    //> action).
-    reg p_is_desc : Bit {
-        initial it <= false
-        it <= if {
-            when st == #Parse => (rq1 == 0x06w8) && (new_sel != 7w3)
-            else => it
-        }
-    }
     //> GET_STATUS (device).
     reg p_is_get_status : Bit {
         initial it <= false
@@ -853,9 +843,6 @@ pub mod Serial {
     //> consumed one clock after arrival by endpoint::SerialOutData's
     //> registered accept/reject).
     incoming rx_room : Bit
-    //> Free slots in the tx FIFO (unused here -- arm sizing reads
-    //> txfifo_count directly).
-    incoming tx_room : Word[7]
 
     //> The token decode's registered facts (see endpoint::Ep0).
     incoming tok_match_r : Bit
@@ -986,14 +973,11 @@ pub mod Serial {
     }
     //> 1-clock pulse alongside resp_req: a NEW packet was armed (vs a
     //> retransmit of the pending snapshot) -- the core starts the
-    //> snapshot load on it.
-    //> The fresh-arm strobe: NOT reset (holds through reset/bus_reset/
-    //> set_cfg); harmless because the core only ever consumes it
-    //> alongside a resp_req pulse.
+    //> snapshot load on it.  Only meaningful alongside resp_req.
     outgoing reg resp_fresh : Bit {
         initial it <= false
         it <= if {
-            when reset || bus_reset || set_cfg => it
+            when reset || bus_reset || set_cfg => false
             when indata.arm_new => true
             else => false
         }
@@ -1017,13 +1001,9 @@ pub mod Serial {
         it := indata.ser_ack_wait
     }
 
-    unused tx_room
-    // Unused input: tx_room (arm sizing reads txfifo_count directly).
-    // The data record's len field is likewise unread here: the rx
-    // push (mem::UsbByteStream) counts the packet's bytes itself, and
-    // the whole packet is accepted or rejected on rx_room alone
-    // (the unpacked record lives in endpoint::SerialOutData).
-
+    // The data record's len field is unread here: the rx push
+    // (mem::UsbByteStream) counts the packet's bytes itself, and the
+    // whole packet is accepted or rejected on rx_room alone.
 }
 
 //> serial_out_data -- the EP1 bulk-OUT data stage.  Registers the

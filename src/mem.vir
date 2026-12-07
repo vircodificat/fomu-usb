@@ -232,9 +232,6 @@ pub mod UsbByteStream {
     outgoing tx_count : Word[7] {
         it := txfifo.count
     }
-    outgoing tx_room : Word[7] {
-        it := 16w7 - txfifo.count
-    }
 
     reg rx_pop_d : Bit {
         initial it <= false
