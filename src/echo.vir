@@ -1,3 +1,4 @@
+import lib_fifo
 import uart
 
 //> The echo server: the bridge between the USB core's byte stream and
@@ -5,7 +6,7 @@ import uart
 //>
 //> Data path (the echo):
 //>
-//>     host --USB--> usb_rx (Pipe) --> EchoFifo --> UartSender --> txd
+//>     host --USB--> usb_rx (Pipe) -->   fifo   --> UartSender --> txd
 //>                                                                    | (loop wire,
 //>                                                                    |  see top.vir)
 //>     host <--USB-- usb_tx (Pipe) <-- hold slot <-- UartReceiver <-- rxd
@@ -19,89 +20,14 @@ import uart
 //>
 //> Flow control, end to end (nothing in this chain can drop a byte):
 //>
-//> - `usb_rx.ready` is low once the EchoFifo holds 12 bytes; the USB core then
+//> - `usb_rx.ready` is low once the fifo holds 12 bytes; the USB core then
 //>   stops popping its rx FIFO and NAKs bulk-OUT packets, and the host
 //>   retries.
 //> - The sender only starts a new byte once the previously *received*
-//>   byte has been handed to the USB core (`tx_drained`), so the hold
+//>   byte has been handed to the USB core (`!hold_valid`), so the hold
 //>   slot can never be overwritten by a later received byte.
 //> - Bytes are only pushed into the USB core's tx FIFO when it has
 //>   room (`usb_tx.ready`).
-mod EchoFifo {
-    //> A 16x8 circular FIFO over the `memory` construct.  Interface
-    //> contract:
-    //>
-    //> - `push_valid` pushes `push_data` onto the tail on that clk
-    //>   edge.  There is no push-side backpressure; the `room` throttle
-    //>   below is what keeps the queue from overflowing.
-    //> - `pop_en` consumes the head byte on that clk edge.  `pop_data`
-    //>   is a registered read: mem[rd_ptr] is captured on every clk
-    //>   edge, so the byte consumed at cycle N appears on `pop_data`
-    //>   during cycle N+1 (and pop_data tracks the new head again from
-    //>   cycle N+2 on).  The echo server pairs its registered sender
-    //>   load strobe (`pop_r`, below) with exactly that one-clk-later
-    //>   byte; it pops at most one byte per sender frame (~4170 clks
-    //>   apart) and never pops an empty queue, so the pairing holds.
-    //> - `count` is the number of stored bytes (0..16, saturating:
-    //>   a simultaneous push and pop is a no-op).  `room` is high while
-    //>   count < 12; the 4 slots still free at that threshold absorb
-    //>   the bytes in flight in the USB core's pop pipeline (rx_pop_d
-    //>   -> rx_valid_r -> rx_valid in mem::UsbByteStream) after the
-    //>   throttle takes effect.
-    incoming clock        : Clock
-    incoming push_data    : Word[8]
-    incoming push_valid   : Bit
-    incoming pop_en       : Bit
-    outgoing reg pop_data : Word[8] {
-        it <= mem[dyn rd_ptr]
-    }
-    outgoing count        : Word[5] {
-        it := cnt
-    }
-    outgoing room         : Bit {
-        it := cnt < 12w5
-    }
-
-    reg wr_ptr : Word[4] {
-        initial it <= 0w4
-        it <= if {
-            when push_valid => it + 1w4
-            else            => it
-        }
-    }
-
-    reg rd_ptr : Word[4] {
-        initial it <= 0w4
-        it <= if {
-            when pop_en => it + 1w4
-            else        => it
-        }
-    }
-
-    //> Saturating count: a simultaneous push and pop is a no-op; the
-    //> count never leaves 0..16.
-    reg cnt : Word[5] {
-        initial it <= 0w5
-        it <= if {
-            when push_valid && !pop_en && (it != 16w5) => it + 1w5
-            when pop_en && !push_valid && (it != 0w5)  => it - 1w5
-            else                                       => it
-        }
-    }
-
-    //> 16 slots of 8 bits.  One write site, guarded by push_valid.
-    //> The memory has no reset: the server never pops an empty queue,
-    //> so unwritten slots are never read.  A read of the address written in the
-    //> same cycle sees the old value (read-before-write).
-    memory mem[16] : Word[8] {
-        if {
-            when push_valid {
-                it[dyn wr_ptr] <= push_data
-            }
-        }
-    }
-}
-
 pub mod EchoServer {
     incoming clock : Clock
 
@@ -111,31 +37,43 @@ pub mod EchoServer {
     outgoing txd : Bit
     incoming rxd : Bit
 
-    mod fifo of EchoFifo {
-        it.clock      := clock
-        it.pop_en     := fifo_pop
-        usb_rx.ready := it.room
+    //> The host bytes waiting for the sender (16 x 8, registered read).
+    //> `usb_rx.ready` (room) is high while it holds fewer than 12 bytes;
+    //> the 4 slots still free at that threshold absorb the bytes in
+    //> flight in the USB core's pop pipeline (rx_pop_d -> rx_valid_r ->
+    //> rx_valid in mem::UsbByteStream) after the throttle takes effect,
+    //> so it never overflows.  The server pops at most one byte per
+    //> sender frame (~4170 clks apart) and never pops an empty FIFO; the
+    //> registered sender load strobe (`pop_r`) pairs with the byte the
+    //> read registers one clock after the pop.
+    mod fifo of lib_fifo::Fifo16 {
+        it.clock  := clock
+        it.reset  := false
+        it.rd_en  := fifo_pop
+        usb_rx.ready := it.count < 12w7
 
-        it.push_data := match usb_rx.data {
+        it.wr_data := match usb_rx.data {
             with @Valid(b)  => b
             with @Invalid() => 0w8
         }
 
-        it.push_valid := match usb_rx.data {
+        it.wr_en := match usb_rx.data {
             with @Valid(?)  => true
             with @Invalid() => false
         }
     }
+    // The room throttle keeps it from ever filling.
+    unused fifo.full
 
     mod sender of uart::UartSender {
         it.clock := clock
-        it.data  := fifo.pop_data
+        it.data  := fifo.rd_data
         it.data_valid := pop_r
         txd := it.tx
     }
 
     wire fifo_pop : Bit {
-        it := (fifo.count != 0w5) && sender.ready && !hold_valid && !pop_r
+        it := !fifo.empty && sender.ready && !hold_valid && !pop_r
     }
 
     reg pop_r : Bit {

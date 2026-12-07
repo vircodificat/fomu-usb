@@ -80,7 +80,7 @@ module Top
 │       ├── usb_tx_phy       packet records → pads (CRC, stuffing, NRZI)
 │       └── usb_fifo16x8 ×2  rx FIFO, tx FIFO
 ├── EchoServer (src/echo.vir)
-│   ├── EchoFifo             16×8 queue host → UART
+│   ├── fifo                 16×8 queue host → UART (lib_fifo::Fifo16)
 │   ├── UartSender           bytes → 115200 8N1 tx wire
 │   ├── UartReceiver         115200 8N1 rx wire → bytes
 │   └── hold slot            one-byte register, receiver → USB tx FIFO

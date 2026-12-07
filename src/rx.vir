@@ -1,51 +1,25 @@
+//! The USB receive path: RxPacketCore (the decoder FSM; the server of
+//! the phy::RxBitStream socket and the publisher of the
+//! one-packet-lifetime usb_types::RxPacketInfo lane) and RxClassifier
+//! (capture enables + the bad accumulator).
+
 import crc
-import ice40
+import lib_bram
 import phy
 import usb_types
-//> The USB receive path: RxPacketCore (the
-//> decoder FSM; the server of the phy::RxBitStream socket and the
-//> publisher of the one-packet-lifetime usb_types::RxPacketInfo lane),
-//> RxClassifier (capture enables + the bad accumulator) and RxRam
-//> (the received-payload buffer).
+
 enum type RxPktState {
     Idle = 0b00w2
     Sync = 0b01w2
     Body = 0b10w2
 }
 
-//> `RxRam` is the received-payload buffer whose independent write and read
-//> ports let the decoder stream bytes in during a packet while the consumer
-//> reads the previous packet out, so reception and consumption never block.
-mod RxRam {
-    incoming clock : Clock
-    incoming we : Bit
-    incoming wa : Word[6]
-    incoming wd : Word[8]
-    incoming ra : Word[6]
-    outgoing rd : Word[8]
-
-    mod ram of ice40::SbRam40_4k {
-        it.RCLK  := clock
-        it.WCLK  := clock
-        it.RCLKE := true
-        it.WCLKE := true
-        it.RE    := true
-        it.WE    := we
-        it.WADDR := zext(wa)
-        it.RADDR := zext(ra)
-        it.WDATA := word(0w8, wd)
-        it.MASK  := 0xFF00
-        rd       := it.RDATA[8..0]
-    }
-}
-
-
 //> `RxPacketCore` is the synchronous FSM that owns the phy::RxBitStream
 //> socket (the decoder is the server of the packet/bit seam, mirroring
 //> TxPacket on the TX side): it matches the PHY's packet events into the
 //> framing FSM, classifies each packet by PID family through RxClassifier,
 //> checks PID complement and CRC5/CRC16, streams data payload straight into
-//> RxRam, and publishes every decoded packet on the one-packet-lifetime
+//> its block RAM, and publishes every decoded packet on the one-packet-lifetime
 //> `usb_types::RxPacketInfo` lane: @Valid from the packet's EOP, cleared at the next
 //> SOP.  No strobes anywhere.
 pub mod RxPacketCore {
@@ -298,12 +272,14 @@ pub mod RxPacketCore {
         it.bc        := bc
     }
 
-    mod ram of RxRam {
+    //> The received-payload buffer: the decoder streams bytes in while
+    //> the consumer reads the previous packet out.
+    mod ram of lib_bram::Bram256x8 {
         it.clock := clock
         it.we    := ram_write_r
-        it.wa    := ram_write_addr_r
+        it.wa    := word(0w2, ram_write_addr_r)
         it.wd    := bshift
-        it.ra    := dt_rd_addr
+        it.ra    := word(0w2, dt_rd_addr)
     }
 
     // ---- the one decoded-packet lane -------------------------------------

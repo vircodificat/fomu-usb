@@ -1,5 +1,5 @@
 import crc
-import ice40
+import lib_bram
 import phy
 import usb_types
 // The USB transmit path: TxPacket (the single serialization engine)
@@ -196,34 +196,6 @@ pub mod TxPacket {
     }
 }
 
-//> `SnapRam` provides a dual-port snapshot buffer so captured data can be
-//> written by the capture path while the read side fetches it independently;
-//> write is confined to the lower half of the block so reads from the
-//> rest of the RAM never collide with capture data.
-@unsafe_clocks
-pub mod SnapRam {
-    incoming clock : Clock
-    incoming we : Bit on clock
-    incoming wa : Word[7] on clock
-    incoming wd : Word[8] on clock
-    incoming ra : Word[7] on clock
-    outgoing rd : Word[8] on clock
-
-    mod ram of ice40::SbRam40_4k {
-        it.RCLK  := clock
-        it.WCLK  := clock
-        it.RCLKE := true
-        it.WCLKE := true
-        it.RE    := true
-        it.WE    := we && !wa[6]
-        it.WADDR := zext(wa)
-        it.RADDR := zext(ra)
-        it.WDATA := word(0w8, wd)
-        it.MASK  := 0xFF00
-        rd       := it.RDATA[8..0]
-    }
-}
-
 //> `UsbSnapshotLoader` freezes a serial-EP response into a tiny snapshot
 //> RAM when the response is armed, so the packet transmitter can fetch
 //> bytes at its own pace without contending with the live FIFO head,
@@ -288,11 +260,14 @@ pub mod UsbSnapshotLoader {
             else => it
         }
     }
-    mod snapram of SnapRam {
+    //> The snapshot buffer.  Writes are confined to the lower half
+    //> (li < 64), so reads from the rest of the RAM never see capture
+    //> data.
+    mod snapram of lib_bram::Bram256x8 {
         it.clock := clock
-        it.we    := load_run && !arm_fresh && !(reset || bus_reset)
-        it.wa    := li
+        it.we    := load_run && !arm_fresh && !(reset || bus_reset) && !li[6]
+        it.wa    := word(0w1, li)
         it.wd    := fifo_head
-        it.ra    := rd_addr
+        it.ra    := word(0w1, rd_addr)
     }
 }

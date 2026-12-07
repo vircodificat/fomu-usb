@@ -1,0 +1,190 @@
+//! Byte FIFOs.  Virdant mods cannot take a depth parameter, so each
+//! depth / read style is a named variant.  The variants are kept
+//! textually identical apart from the depth (the pointer width, the
+//! `full` threshold and the memory size) and the read style; change
+//! them together.
+//!
+//! Common contract (every variant):
+//!
+//! - `wr_en` writes `wr_data` at the tail on that clock edge.
+//! - `rd_en` consumes the head on that clock edge.
+//! - Neither side is guarded: the caller must not write while `full`
+//!   or read while `empty`.
+//! - `count` is the number of stored bytes; a simultaneous write and
+//!   read leaves it unchanged.
+//! - `reset` empties the FIFO (the contents are not cleared).
+
+//> 16 x 8, first-word fall-through: `rd_data` shows the head
+//> combinationally (it changes the clock after a read, or after the
+//> first write into an empty FIFO).
+pub mod Fifo16Fwft {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming wr_en : Bit
+    incoming wr_data : Word[8]
+    incoming rd_en : Bit
+    outgoing rd_data : Word[8] {
+        it := mem[dyn rd_ptr]
+    }
+    outgoing count : Word[7] {
+        it := cnt
+    }
+    outgoing full : Bit {
+        it := cnt == 16w7
+    }
+    outgoing empty : Bit {
+        it := cnt == 0w7
+    }
+
+    reg wr_ptr : Word[4] {
+        initial it <= 0w4
+        it <= if {
+            when reset => 0w4
+            when wr_en => it + 1w4
+            else       => it
+        }
+    }
+
+    reg rd_ptr : Word[4] {
+        initial it <= 0w4
+        it <= if {
+            when reset => 0w4
+            when rd_en => it + 1w4
+            else       => it
+        }
+    }
+
+    reg cnt : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset           => 0w7
+            when wr_en && !rd_en => it + 1w7
+            when rd_en && !wr_en => it - 1w7
+            else                 => it
+        }
+    }
+
+    memory mem[16] : Word[8] {
+        if {
+            when wr_en {
+                it[dyn wr_ptr] <= wr_data
+            }
+        }
+    }
+}
+
+//> 16 x 8, registered read: `rd_data` captures the head on every
+//> clock edge, so the byte consumed by `rd_en` at cycle N is on
+//> `rd_data` during cycle N+1.
+pub mod Fifo16 {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming wr_en : Bit
+    incoming wr_data : Word[8]
+    incoming rd_en : Bit
+    outgoing reg rd_data : Word[8] {
+        it <= mem[dyn rd_ptr]
+    }
+    outgoing count : Word[7] {
+        it := cnt
+    }
+    outgoing full : Bit {
+        it := cnt == 16w7
+    }
+    outgoing empty : Bit {
+        it := cnt == 0w7
+    }
+
+    reg wr_ptr : Word[4] {
+        initial it <= 0w4
+        it <= if {
+            when reset => 0w4
+            when wr_en => it + 1w4
+            else       => it
+        }
+    }
+
+    reg rd_ptr : Word[4] {
+        initial it <= 0w4
+        it <= if {
+            when reset => 0w4
+            when rd_en => it + 1w4
+            else       => it
+        }
+    }
+
+    reg cnt : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset           => 0w7
+            when wr_en && !rd_en => it + 1w7
+            when rd_en && !wr_en => it - 1w7
+            else                 => it
+        }
+    }
+
+    memory mem[16] : Word[8] {
+        if {
+            when wr_en {
+                it[dyn wr_ptr] <= wr_data
+            }
+        }
+    }
+}
+
+//> 64 x 8, registered read (as Fifo16): one full-size USB packet.
+pub mod Fifo64 {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming wr_en : Bit
+    incoming wr_data : Word[8]
+    incoming rd_en : Bit
+    outgoing reg rd_data : Word[8] {
+        it <= mem[dyn rd_ptr]
+    }
+    outgoing count : Word[7] {
+        it := cnt
+    }
+    outgoing full : Bit {
+        it := cnt == 64w7
+    }
+    outgoing empty : Bit {
+        it := cnt == 0w7
+    }
+
+    reg wr_ptr : Word[6] {
+        initial it <= 0w6
+        it <= if {
+            when reset => 0w6
+            when wr_en => it + 1w6
+            else       => it
+        }
+    }
+
+    reg rd_ptr : Word[6] {
+        initial it <= 0w6
+        it <= if {
+            when reset => 0w6
+            when rd_en => it + 1w6
+            else       => it
+        }
+    }
+
+    reg cnt : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset           => 0w7
+            when wr_en && !rd_en => it + 1w7
+            when rd_en && !wr_en => it - 1w7
+            else                 => it
+        }
+    }
+
+    memory mem[64] : Word[8] {
+        if {
+            when wr_en {
+                it[dyn wr_ptr] <= wr_data
+            }
+        }
+    }
+}

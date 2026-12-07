@@ -1,128 +1,7 @@
+import lib_fifo
 import usb_types
-// USB storage and the bulk endpoint's data plane: the two byte FIFOs
-// (TxFifo / RxFifo) and UsbByteStream (packet-level <-> byte-pipe
-// adaptation).  The other memories live with their owners: rx::RxRam
-// (received payload), tx::SnapRam (the snapshot the loader freezes
-// bulk-IN responses into) and usb_descriptors::DescRom.
-
-//> `TxFifo` decouples byte producers from the bit-serial USB transmitter,
-//> absorbing bursts so transmit pacing is never limited by the producer;
-//> its small size reflects that the consumer drains at a predictable rate.
-mod TxFifo {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming wr_en : Bit
-    incoming wr_data : Word[8]
-    incoming rd_en : Bit
-    outgoing rd_data : Word[8] {
-        it := mem[dyn rd_ptr]
-    }
-    outgoing count : Word[7] {
-        it := cnt
-    }
-    outgoing full : Bit {
-        it := cnt == 16w7
-    }
-    outgoing empty : Bit {
-        it := cnt == 0w7
-    }
-
-    reg wr_ptr : Word[4] {
-        initial it <= 0w4
-        it <= if {
-            when reset => 0w4
-            when wr_en => it + 1w4
-            else       => it
-        }
-    }
-
-    reg rd_ptr : Word[4] {
-        initial it <= 0w4
-        it <= if {
-            when reset => 0w4
-            when rd_en => it + 1w4
-            else       => it
-        }
-    }
-
-    reg cnt : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset           => 0w7
-            when wr_en && !rd_en => it + 1w7
-            when rd_en && !wr_en => it - 1w7
-            else                 => it
-        }
-    }
-
-    memory mem[16] : Word[8] {
-        if {
-            when wr_en {
-                it[dyn wr_ptr] <= wr_data
-            }
-        }
-    }
-}
-
-//> `RxFifo` absorbs a full received packet burst from the fixed-rate USB
-//> side so the slower byte-stream consumer can drain at its own pace;
-//> its depth matches one maximum-size packet, letting producers back off
-//> on full rather than dropping bytes.
-mod RxFifo {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming wr_en : Bit
-    incoming wr_data : Word[8]
-    incoming rd_en : Bit
-    outgoing reg rd_data : Word[8] {
-        it <= mem[dyn rd_ptr]
-    }
-    outgoing count : Word[7] {
-        it := cnt
-    }
-    outgoing full : Bit {
-        it := cnt == 64w7
-    }
-    outgoing empty : Bit {
-        it := cnt == 0w7
-    }
-
-    reg wr_ptr : Word[6] {
-        initial it <= 0w6
-        it <= if {
-            when reset => 0w6
-            when wr_en => it + 1w6
-            else       => it
-        }
-    }
-
-    reg rd_ptr : Word[6] {
-        initial it <= 0w6
-        it <= if {
-            when reset => 0w6
-            when rd_en => it + 1w6
-            else       => it
-        }
-    }
-
-    reg cnt : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset           => 0w7
-            when wr_en && !rd_en => it + 1w7
-            when rd_en && !wr_en => it - 1w7
-            else                 => it
-        }
-    }
-
-    memory mem[64] : Word[8] {
-        if {
-            when wr_en {
-                it[dyn wr_ptr] <= wr_data
-            }
-        }
-    }
-}
+// The bulk endpoint's data plane: UsbByteStream (packet-level <->
+// byte-pipe adaptation over two lib_fifo FIFOs).
 
 //> `UsbByteStream` is the bulk endpoint's data plane: it adapts packet-level
 //> transfers to simple byte pipes by bursting whole received payloads into a
@@ -149,14 +28,17 @@ pub mod UsbByteStream {
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]
 
-    mod rxfifo of RxFifo {
+    //> Absorbs one whole received packet (64 bytes), so the byte-pipe
+    //> consumer drains at its own pace.
+    mod rxfifo of lib_fifo::Fifo64 {
         it.clock   := clock
         it.reset   := reset || bus_reset
         it.wr_en   := rx_push_run_d
         it.wr_data := dt_rd_data
         it.rd_en   := rx_pop_d
     }
-    mod txfifo of TxFifo {
+    //> Queues bytes for the host; the snapshot loader pops its head.
+    mod txfifo of lib_fifo::Fifo16Fwft {
         it.clock   := clock
         it.reset   := reset || bus_reset
         it.wr_en   := txfifo_wr_d

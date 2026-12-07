@@ -1028,7 +1028,7 @@ mod SerialInData {
     wire arm_new_i : Bit {
         it := tk_in && !ser_ack_wait && tx_nonempty
     }
-    //> The fresh-arm payload length: the whole tx FIFO.  mem::TxFifo is
+    //> The fresh-arm payload length: the whole tx FIFO.  The tx FIFO is
     //> 16 deep, so txfifo_count <= 16 never exceeds the 64-byte bulk
     //> max packet size.  INVARIANT: if the tx FIFO ever grows past 64,
     //> a min(count, 64) clamp must be added as a REGISTERED flag, never
