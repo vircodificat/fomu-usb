@@ -88,14 +88,11 @@ pub mod RxPacketCore {
         initial it <= 0w6
         it <= bc[6..0]
     }
-    reg head_write_r : Word[8] {
-        initial it <= 0w8
+    reg head_shift_r : Bit {
+        initial it <= false
         it <= if {
-            when reset || bus_reset => 0w8
-            else => word(dt_wr && (bc == 7w7), dt_wr && (bc == 6w7),
-            dt_wr && (bc == 5w7), dt_wr && (bc == 4w7),
-            dt_wr && (bc == 3w7), dt_wr && (bc == 2w7),
-            dt_wr && (bc == 1w7), dt_wr && (bc == 0w7))
+            when reset || bus_reset => false
+            else => dt_wr && (bc < 8w7)
         }
     }
 
@@ -449,74 +446,15 @@ pub mod RxPacketCore {
     }
 
     // ---- data head window -------------------------------------------------
-    outgoing reg head0 : Word[8] {
-        initial it <= 0w8
+    //> Payload bytes 0..7, shifted in from the top as they arrive: only
+    //> an 8-byte packet (a SETUP request) leaves byte 0 at [8..0].
+    outgoing reg dt_head : Word[64] {
+        initial it <= 0w64
         it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[0] => bshift
+            when reset || bus_reset => 0w64
+            when head_shift_r => word(bshift, it[64..8])
             else => it
         }
-    }
-    outgoing reg head1 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[1] => bshift
-            else => it
-        }
-    }
-    outgoing reg head2 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[2] => bshift
-            else => it
-        }
-    }
-    outgoing reg head3 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[3] => bshift
-            else => it
-        }
-    }
-    outgoing reg head4 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[4] => bshift
-            else => it
-        }
-    }
-    outgoing reg head5 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[5] => bshift
-            else => it
-        }
-    }
-    outgoing reg head6 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[6] => bshift
-            else => it
-        }
-    }
-    outgoing reg head7 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write_r[7] => bshift
-            else => it
-        }
-    }
-    outgoing dt_head : Word[64] {
-        it := word(head7, head6, head5,
-        head4, head3, head2,
-        head1, head0)
     }
     outgoing dt_rd_data : Word[8] {
         it := ram.rd

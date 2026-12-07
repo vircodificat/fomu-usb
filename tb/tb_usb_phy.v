@@ -69,10 +69,6 @@ module tb_usb_phy;
         .\rx.event (rx_out), .\rx.error (rx_perr),
         .pkt(pkt),
         .tok(tok), .dat(),
-        // the head bytes are also exported one-by-one; dt_head carries
-        // the same bytes concatenated, so these are left unconnected
-        .head0(), .head1(), .head2(), .head3(),
-        .head4(), .head5(), .head6(), .head7(),
         .dt_head(dt_head), .dt_rd_data(dt_rd_data));
 
     // the lane is LEVEL, not pulsed: gate the captures with a rising-edge
