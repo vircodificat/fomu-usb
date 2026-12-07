@@ -354,7 +354,7 @@ mod TxPhy {
     //> non-stuffed Data bit time.
     server socket tx of TxBitStream {
         it.ready   := state == #Idle
-        it.consume := guard_last || consume_data
+        it.consume := consume
         it.done    := done_r
     }
 
@@ -363,11 +363,6 @@ mod TxPhy {
     //> TxBitStream).
     reg done_r : Bit {
         initial it <= false
-        it <= if {
-            when reset => false
-            when (state == #EopJ) && bit_end_r => true
-            else => false
-        }
     }
     //> D+ drive level (meaningful only while output_enable is high):
     //> J (D+ high) while nrzi_encoder.level is 0, K (D+ low) while it
@@ -386,12 +381,6 @@ mod TxPhy {
     //> time (bus release).
     outgoing reg output_enable : Bit {
         initial it <= false
-        it <= if {
-            when reset => false
-            when guard_last => true
-            when (state == #EopJ) && bit_end_r => false
-            else => it
-        }
     }
 
     //> The transmit-side bit stuffer: inserts the stuffed 0 after six
@@ -433,22 +422,16 @@ mod TxPhy {
     wire guard_last : Bit {
         it := (state == #Guard) && guard_last_r
     }
-    //> The engine is inside a bit-time state (Data, Eop0 or EopJ).
-    wire in_bit_time : Bit {
-        it := (state == #Data) || (state == #Eop0) || (state == #EopJ)
-    }
     //> The final clock of a Data bit time (stuffed or not).
     wire data_bit_end : Bit {
         it := (state == #Data) && bit_end_r
     }
-    //> The final clock of a bit time that is NOT a stuffed 0 (a
-    //> stuffed bit time consumes no raw bit).
-    wire raw_bit_end : Bit {
-        it := data_bit_end && !stuffer.stuff_next
-    }
-    //> A raw bit is consumed at this edge (TxPacket advances on it).
-    wire consume_data : Bit {
-        it := raw_bit_end && raw_valid
+    //> A raw bit is consumed at this edge (TxPacket advances on it):
+    //> the guard->data edge takes the packet's first raw bit, and the
+    //> final clock of every non-stuffed Data bit time takes the next
+    //> one (a stuffed bit time consumes no raw bit).
+    wire consume : Bit {
+        it := guard_last || (data_bit_end && !stuffer.stuff_next && raw_valid)
     }
     //> The edge that ends Data: no raw bits remain after this one
     //> (the tag went @Invalid) and this bit time is not itself a
@@ -456,7 +439,7 @@ mod TxPhy {
     //> six, the stuffed 0 goes out first and Data ends one bit time
     //> later.
     wire packet_end : Bit {
-        it := raw_bit_end && !raw_valid
+        it := data_bit_end && !stuffer.stuff_next && !raw_valid
     }
 
     // ---- decision flags, registered one clock ahead --------------------
@@ -466,20 +449,12 @@ mod TxPhy {
     //> instead of a compare cone.
     reg guard_last_r : Bit {
         initial it <= false
-        it <= if {
-            when reset => false
-            else => (state == #Guard) && (guard_count == 6w3)
-        }
     }
     //> Last clock of a bit time (Data/Eop0/EopJ), REGISTERED one
     //> clock ahead from bit_phase == 2: the bit-time end decisions
     //> read a 1-bit register instead of a compare cone.
     reg bit_end_r : Bit {
         initial it <= false
-        it <= if {
-            when reset => false
-            else => in_bit_time && (bit_phase == 2w2)
-        }
     }
 
     // ---- the engine ----------------------------------------------------
@@ -493,46 +468,109 @@ mod TxPhy {
     //> §7.1.13.2.1: EOP = SE0 ~2 bit times then J for 1 bit time)
     reg state : TxPhyState {
         initial it <= #Idle
-        it <= if {
-            when reset => #Idle
-            when tx.start => #Guard
-            when guard_last => #Data
-            when packet_end => #Eop0
-            when (it == #Eop0) && bit_end_r && (eop_count == 1w3) => #EopJ
-            when (it == #EopJ) && bit_end_r => #Idle
-            else => it
-        }
     }
     //> Clock phase within the current bit time (0..3).  Holds during
     //> Idle/Guard; zeroed at every bit-time boundary.
     reg bit_phase : Word[2] {
         initial it <= 0w2
-        it <= if {
-            when reset => 0w2
-            when guard_last => 0w2
-            when in_bit_time && bit_end_r => 0w2
-            when in_bit_time => it + 1w2
-            else => it
-        }
     }
     //> Guard clock counter (8 clks = 2 bit times of released bus between packets).
     reg guard_count : Word[3] {
         initial it <= 0w3
-        it <= if {
-            when reset => 0w3
-            when tx.start => 0w3
-            when (state == #Guard) && !guard_last_r => it + 1w3
-            else => it
-        }
     }
     //> EOP bit-time counter: Eop0 lasts 2 bit times (eop_count 0 and 1).
     reg eop_count : Word[3] {
         initial it <= 0w3
-        it <= if {
-            when reset => 0w3
-            when packet_end => 0w3
-            when (state == #Eop0) && bit_end_r && (it != 1w3) => it + 1w3
-            else => it
+    }
+
+    // The engine.  The look-ahead flags are single-target equations,
+    // so they are driven as expressions ahead of the table; the table
+    // itself chains each arm's conditionals onto the arm
+    // (`with #State if { ... }`), and anything an arm leaves
+    // undriven holds.
+    //
+    // `tx.start` is handled in the #Idle arm alone because the framer
+    // gates it with `ready` (high only while the FSM is Idle).
+    if {
+        when reset {
+            state         <= #Idle
+            bit_phase     <= 0w2
+            guard_count   <= 0w3
+            eop_count     <= 0w3
+            output_enable <= false
+            done_r        <= false
+            guard_last_r  <= false
+            bit_end_r     <= false
+        }
+        else {
+            guard_last_r <= match state {
+                with #Guard => guard_count == 6w3
+                else        => false
+            }
+            bit_end_r <= match state {
+                with #Data => bit_phase == 2w2
+                with #Eop0 => bit_phase == 2w2
+                with #EopJ => bit_phase == 2w2
+                else       => false
+            }
+            done_r <= match state {
+                with #EopJ => bit_end_r
+                else       => false
+            }
+            match state {
+                with #Idle if {
+                    when tx.start {
+                        state       <= #Guard
+                        guard_count <= 0w3
+                    }
+                }
+                with #Guard if {
+                    when guard_last_r {
+                        state         <= #Data
+                        bit_phase     <= 0w2
+                        output_enable <= true
+                    }
+                    else {
+                        guard_count <= guard_count + 1w3
+                    }
+                }
+                with #Data if {
+                    when packet_end {
+                        state     <= #Eop0
+                        eop_count <= 0w3
+                        bit_phase <= 0w2
+                    }
+                    when bit_end_r {
+                        bit_phase <= 0w2
+                    }
+                    else {
+                        bit_phase <= bit_phase + 1w2
+                    }
+                }
+                with #Eop0 if {
+                    when bit_end_r && (eop_count == 1w3) {
+                        state     <= #EopJ
+                        bit_phase <= 0w2
+                    }
+                    when bit_end_r && (eop_count != 1w3) {
+                        eop_count <= eop_count + 1w3
+                        bit_phase <= 0w2
+                    }
+                    else {
+                        bit_phase <= bit_phase + 1w2
+                    }
+                }
+                with #EopJ if {
+                    when bit_end_r {
+                        state         <= #Idle
+                        output_enable <= false
+                        bit_phase     <= 0w2
+                    }
+                    else {
+                        bit_phase <= bit_phase + 1w2
+                    }
+                }
+            }
         }
     }
 }

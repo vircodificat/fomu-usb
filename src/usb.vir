@@ -3,11 +3,6 @@ import endpoint
 import ice40
 import phy
 
-//> The USB pad-facing link between UsbController and UsbPads: the
-//> core's D+/D- drive levels and tristate control (outgoing; the client
-//> is the core) and the pad samples back (incoming; the server is the
-//> pads).  Electrical bidirectionality stays inside UsbPads' SB_IO
-//> cells; every channel here is unidirectional.
 pub socket UsbTxRx {
     outgoing dp_tx         : Bit
     outgoing dn_tx         : Bit
@@ -17,79 +12,21 @@ pub socket UsbTxRx {
     incoming dn_rx : Bit
 }
 
-//> The tx payload fetch protocol: the client (TxPacket, in
-//> usb::UsbUart) presents the payload byte address it will
-//> draw from next; the server (the producer mux over the
-//> snapshot-RAM / descriptor-ROM read stages in usb::UsbUart) answers
-//> with that byte.  The address LEADS the byte being consumed by one
-//> byte -- the client runs one bit time ahead and registers the
-//> answer -- so the server is free to answer from registered sources
-//> only: the latency is absorbed by the client's fetch pipeline, not
-//> a handshake.
 pub socket FetchRequest {
     outgoing addr : Word[7]
     incoming data : Word[8]
 }
-//> The USB core in Virdant: everything between the byte stream and the
-//> USB pads.  This file holds the pad interface (UsbPads), the power-on
-//> reset (PowerOnReset), the packet/token decoder (RxPacket), the
-//> endpoint protocol mods (usb::Ep0 / usb::Serial, in src/endpoint.vir),
-//> and the core tops (UsbUart, wrapped
-//> by UsbController).  UsbUart is itself factored into four helpers:
-//> the token/data/handshake router (UsbTokenRouter), the response
-//> arbiter (UsbArbiter), the bulk-IN snapshot loader (UsbSnapshotLoader)
-//> and the bulk byte-stream engine (UsbByteStream, exposing the byte
-//> stream as two Pipe[Word[8]] handshake sockets; UsbController
-//> forwards those sockets unchanged to the ext-world boundary).  The physical-layer mods (RxPhy,
-//> TxPhy) live in src/phy.vir, with the NRZI coder and the bit stuffing
-//> in their own packages (src/nrzi.vir, src/bitstuffing.vir); the TX packet framer
-//> (TxPacket, the TX-side mirror of RxPacket) is defined below; the serial
-//> CRC LFSRs (Crc5/Crc16) in src/crc.vir.  The indexed memories (TxFifo /
-//> RxFifo / DescRom) are plain Virdant mods over the `memory`
-//> construct (DescRom's contents: mem/desc_rom.bin via @image);
-//> only the bidirectional USB pads (UsbPads, the only `inout` in the
-//> design) stay vendored in ext/usb_pads.sv.
-//>
-//> Topology (wired by export mod Top in src/top.vir):
-//>
-//>     UsbPor (~175 ms) --por_done--> UsbController --byte stream--> echo
-//>     UsbController <=UsbTxRx socket=> UsbPads (ext, SB_IO)
-//>
-//> The pad-facing side is deliberately UNIDIRECTIONAL: the only
-//> bidirectional nets in the whole design live inside UsbPads.
-//>
-//> The two USB D+/D- tristate pad cells (iCE40 SB_IO, PIN_TYPE
-//> 6'b101001) -- the one ext mod that touches a bidirectional net.
-//> Body in ext/usb_pads.sv: two SB_IO instances, one per line, sharing
-//> a single output_enable (the core drives both lines together or
-//> neither).  From Virdant's point of view every wire here is
-//> unidirectional: we drive the pads via dp_tx/dn_tx gated by
-//> output_enable, and sample them back via dp_rx/dn_rx; the electrical
-//> bidirectionality never crosses this boundary (the ext body's
-//> `inout` port declarations are the Verilog-side plumbing that gets
-//> the SB_IO PACKAGE_PIN nets out to the Top ports / PCF pins).
 pub ext mod UsbPads {
-    //> USB D+ pad side, out to the Top port (PCF pin A1 in fomu.pcf);
-    //> electrically bidirectional, driven/sampled by the SB_IO cell
-    //> inside the ext body.
     outgoing usb_dp : Bit
-    //> USB D- pad side, out to the Top port (PCF pin A2 in fomu.pcf);
-    //> ditto.
     outgoing usb_dn : Bit
-    //> The core-facing side: the drive levels / tristate control come
-    //> in on the outgoing channels, the pad samples go back on the incoming
-    //> channels (see the usb::UsbTxRx socket banner).
     server socket usb of UsbTxRx
 }
 
-//> Power-on reset / USB attach delay
+//> `PowerOnReset` gates the rest of the design off until the FPGA fabric and
+//> USB PHY have fully stabilized after configuration, releasing `done` only
+//> after a fixed settle delay so downstream logic never sees glitchy state.
 pub mod PowerOnReset {
-    //> 48 MHz board clock.
     incoming clock : Clock
-    //> High (sticky) once the POR count completes.  Consumed at the
-    //> top (src/top.vir): wired directly to the usb_dp_pu pad (the D+
-    //> pull-up = attach), and into UsbController, where it is
-    //> registered once more (por_rst) to form the core-wide reset.
     outgoing reg done : Bit {
         initial it <= false
         it <= if {
@@ -98,8 +35,6 @@ pub mod PowerOnReset {
         }
     }
 
-    // 24 bits suffice: 8_400_000 < 2^24 = 16_777_216.  Counts up
-    // while por_done_r is still low; holds at the terminal count.
     reg count : Word[24] {
         initial it <= 0
         it <= if {
@@ -109,22 +44,9 @@ pub mod PowerOnReset {
     }
 }
 
-//> A decoded token packet record: usb::RxTokenRec latches it at the
-//> token's EOP and holds it until the next token.  The fields are
-//> FLAT, not a union: on a SOF capture the addr/endp slots go stale
-//> and the frame slot is captured, and vice versa on non-SOF tokens
-//> -- exactly the per-field reg semantics this record replaced.
-//>
-//> `pid` -- the 4-bit PID value (OUT 1 / IN 9 / SOF 5 / SETUP D).
-//> `crc_ok` -- the registered CRC5 residual verdict (5'h0C after a
-//>   good token stream): a CRC failure delivers the record with this
-//>   low, so the protocol layer retries.
-//> `addr` -- the device address (sh[7..0]; non-SOF tokens only:
-//>   stale on SOF).
-//> `endp` -- the endpoint number (sh[11..7]; non-SOF tokens only:
-//>   stale on SOF).
-//> `frame` -- the SOF frame number (the whole sh; SOF tokens only:
-//>   stale on non-SOF tokens).
+//> `TokenRec` bundles the result of decoding one token packet (SOF or
+//> SETUP/IN/OUT-style token), letting a single Valid-strobed record carry
+//> either a frame number or a device/endpoint target plus its CRC verdict.
 struct type TokenRec {
     pid    : Word[4]
     crc_ok : Bit
@@ -133,34 +55,24 @@ struct type TokenRec {
     frame  : Word[11]
 }
 
-//> A decoded data packet record: usb::RxDataRec latches it at the
-//> data packet's EOP and holds it until the next data packet.
-//>
-//> `pid` -- the 4-bit data PID value (DATA0 3 / DATA1 B).
-//> `len` -- the payload byte count: the data-section byte count
-//>   minus the 2 crc16 wire bytes (0 for a bare 2-byte packet).
-//> `crc_ok` -- the registered CRC16 residual verdict (16'h800D after
-//>   a good payload stream): a CRC failure delivers the record with
-//>   this low, so the protocol layer retries.
+//> `DataRec` summarizes a received data packet so downstream consumers can
+//> validate and size transfers without re-parsing the PID, trusting the
+//> hardware CRC check already recorded in `crc_ok`.
 pub struct type DataRec {
     pid    : Word[4]
     len    : Word[7]
     crc_ok : Bit
 }
 
-//> A decoded handshake record: usb::RxHandshakeRec latches it at the
-//> handshake's EOP and holds it until the next handshake.  Nothing
-//> follows the PID byte on the wire.
-//>
-//> `pid` -- the 4-bit handshake PID value (ACK 2 / NAK A / STALL E).
+//> `HsRec` is deliberately minimal because a handshake packet (ACK/NAK/
+//> STALL/NYET) carries no payload beyond its PID, keeping the flow-control
+//> channel a lightweight, always-valid single-word signal.
 struct type HsRec {
     pid : Word[4]
 }
 
 
-//> The USB 2.0 §8.3.1 Table 8-1 PID type nibbles.  The wire PID byte
-//> is {~pid, pid} (one's-complement check nibble in front), generated
-//> in TxPacket; this enum names the type nibble itself.
+//> The USB 2.0 §8.3.1 Table 8-1 PID type nibbles.
 pub enum type Pid {
     Data0 = 0b0011w4
     Data1 = 0b1011w4
@@ -174,16 +86,6 @@ pub enum type Pid {
     Ping  = 0b0100w4
 }
 
-//> The transmit packet record: the strobe+payload bundle that starts
-//> the TX engine, carried as Valid[TxRec] -- the @Valid tag is the
-//> 1-clock start strobe, the payload is the packet to launch.  The
-//> TX-side mirror of the RX-side records (TokenRec /
-//> DataRec / HsRec, above).
-//>
-//> `pid` -- the packet's PID (the upper complement is generated in
-//>   TxPacket).
-//> `len` -- payload byte count, 0..64 (0 => zero-length packet; a
-//>   data PID still appends its 16 CRC wire bits).
 //>   (USB 2.0 §5.7.3/§5.8.3: FS interrupt/bulk max data payload 64
 //>   bytes per packet)
 pub struct type TxRec {
@@ -192,55 +94,21 @@ pub struct type TxRec {
 }
 
 
-//> usb_rx_packet -- assembles the serial bit stream into packet
-//> records (PID, tokens, data payloads, handshakes).  The
-//> registered-helper structure (the cap precompute + qualify dance)
-//> is load-bearing for the 48 MHz timing -- see
-//> wiki/usb-rx-packet.md.
-//>
-//> Bit counting: nb counts PID-section bits (sync 0..7 ignored, PID
-//> byte 0..7, token data 8..18, crc5 wire bits 19..23, parked at 24
-//> in the data section); n3 is the data-section bit-in-byte index
-//> (0..7, wrapping), with bc counting complete bytes (payload + the
-//> 2 trailing crc16 wire bytes, subtracted at EOP).  Emits 1-clock
-//> registered pulses tk_*/dt_*/hs_*; bad packets are silent.
-//> Payload capture: dt_head = flopped packet bytes 0..7, and the
-//> payload RAM (usb::RxRam above) holds bytes 0..63 in block RAM
-//> (sync read: dt_rd_addr -> dt_rd_data the next clock).
 enum type RxPktState {
     Idle = 0b00w2
     Sync = 0b01
     Body = 0b10
 }
 
-//> The payload RAM: 64 x 8-bit, one iCE40 SB_RAM40_4K cell
-//> (ice40::SbRam40_4k) with WRITE_MODE/READ_MODE left at the default
-//> 0 = NORMAL.  The 8-bit payload rides the cell's low byte (WDATA
-//> zero-extended, MASK 0xFF00 masks the upper byte out of the write)
-//> and the 6-bit byte index rides the low 6 address bits (zext to
-//> the cell's Word[11]).  One write port (single enable -- no decode
-//> tree, no per-byte enable fanout) and one registered synchronous
-//> read port (present ra this clock, the byte is on rd the NEXT clock:
-//> SB_RAM40_4K NORMAL read mode is registered, and RCLKE/RE tied
-//> high make the read side free-running).  The cell is instantiated
-//> explicitly, so yosys maps it directly -- no inference, no
-//> ram_style hint needed.
+//> `RxRam` is the received-payload buffer whose independent write and read
+//> ports let the decoder stream bytes in during a packet while the consumer
+//> reads the previous packet out, so reception and consumption never block.
 mod RxRam {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Write enable: byte-complete strobe, pre-gated with !(bc >= 64)
-    //> by the caller usb::RxPacketCore (its registered ram_write_r; writes
-    //> beyond byte 63 are dropped -- over-length packets go bad and
-    //> dt_valid never fires, so no consumer ever sees a dropped
-    //> byte).
     incoming we : Bit
-    //> Write address: the byte-count index, 0..63.
     incoming wa : Word[6]
-    //> Write data byte.
     incoming wd : Word[8]
-    //> Read address (present this clock; the byte is on rd next clock).
     incoming ra : Word[6]
-    //> Registered read data: mem[ra] as of the previous posedge.
     outgoing rd : Word[8]
 
     mod ram of ice40::SbRam40_4k {
@@ -258,52 +126,17 @@ mod RxRam {
     }
 }
 
-//> Bit stream -> packet records: consumes phy::RxPhy's packet event
-//> stream (event/pkt_err; the SOP/EOP strobes are unpacked locally
-//> from the union) and emits record pulses
-//> -- tk (pulsed Valid[TokenRec] for token arrivals), dt (pulsed
-//> Valid[DataRec] for data arrivals), hs_* (handshake) -- for the
-//> router in the core top.
-//>
-//> The held records (Valid[TokenRec] / Valid[DataRec] / Valid[HsRec])
-//> are passed through as tok_rec / data_rec / hs_rec for in-design
-//> consumers (which unpack them with match).  Token and data arrivals
-//> are also promoted to pulsed Valid[T] ports (tk / dt, @Valid for
-//> exactly one cycle on capture), serving as both the strobe and the
-//> struct payload.  The hs_* flat ports remain for TB compatibility
-//> (tb/tb_usb_phy.v).  A packet record is emitted only if the packet
-//> was good; CRC failures deliver the record with *_crc_ok low
-//> instead (the protocol layer retries), while stuff errors, bad PIDs
-//> and over-length payloads make the packet silent (bad).
+//> `RxPacket` is the boundary module that converts the raw phy::RxBitStream
+//> socket into typed events for the decoder and re-exposes its records with
+//> strobes, so consumers can be driven by clean per-packet pulses rather
+//> than raw bit-level signals.
 mod RxPacket {
-    //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
     incoming reset : Bit
-    //> Bus reset strobe from usb::RxPhy (SE0 held >= 2.5 us): flushes
-    //> everything, including partial packet state.
     incoming bus_reset : Bit
-    //> The packet/bit seam from the PHY (see phy::RxBitStream).
-    //> `event` carries one @Valid payload per cycle-event -- #Bit for
-    //> each unstuffed packet bit (stuffed bits dropped outright),
-    //> #Sop at the J->K edge from idle, #Eop at the packet's SE0 --
-    //> and is unpacked into the strobe-style wires below; the core
-    //> mod (RxPacketCore) keeps the strobe-style interface.  `error`
-    //> is the sticky per-packet error (stuff violation or illegal
-    //> line state); it kills the packet.
     server socket rx of phy::RxBitStream
-    //> Payload RAM read address (the rx-push byte index in the core;
-    //> present this clock, the byte is on dt_rd_data the next).
     incoming dt_rd_addr : Word[6]
 
-    // ---- unpack the event stream ---------------------------------------
-    //> The @Valid tag on `event` carries exactly one of #Bit/#Sop/#Eop
-    //> per cycle (phy::RxPhy's output contract), so these three wires
-    //> are mutually exclusive by construction -- the facts the old
-    //> separate strobe ports documented in prose ("sop cannot coincide
-    //> with bit_valid") are now encoded by the union at the boundary.
-    //> Named after the old ports so the engine body below reads
-    //> unchanged.
     wire inp : Valid[Bit] {
         it := match rx.event {
             with @Valid(@Bit(data)) => @Valid(data)
@@ -323,7 +156,6 @@ mod RxPacket {
         }
     }
 
-    // ---- packet engine + record captures -------------------------------
     mod core of RxPacketCore {
         it.clock      := clock
         it.reset      := reset
@@ -335,27 +167,16 @@ mod RxPacket {
         it.dt_rd_addr := dt_rd_addr
     }
 
-    // ---- record pass-throughs -------------------------------------------
-    //> The held records, for the in-design consumers (they unpack
-    //> them with match).  The token record is also promoted to a
-    //> pulsed Valid[TokenRec] below (tk).
-    //> The held token record (until the next token).
     outgoing tok_rec : Valid[TokenRec] {
         it := core.tok_rec
     }
-    //> The held data record (until the next data packet).
     outgoing data_rec : Valid[DataRec] {
         it := core.data_rec
     }
-    //> The held handshake record (until the next handshake).
     outgoing hs_rec : Valid[HsRec] {
         it := core.hs_rec
     }
 
-    // ---- flat pass-throughs (handshake) ---------------------------------
-    //> The held handshake record (usb::RxPacketCore's capture), unpacked
-    //> to the FLAT record port.  While the record is @Invalid, its flat
-    //> field serves the pre-split reset value (pid = 0).
     wire hs_p : HsRec {
         it := match core.hs_rec {
             with @Valid(h) => h
@@ -365,10 +186,6 @@ mod RxPacket {
         }
     }
 
-    // ---- token arrival pulse -------------------------------------------
-    //> Pulsed token record (@Valid for one cycle on capture, serving
-    //> as both the arrival strobe and the struct payload for consumers
-    //> that register the fields themselves -- see UsbTokenRouter).
     outgoing tk : Valid[TokenRec] {
         it := if {
             when core.tk_strobe => @Valid(match core.tok_rec {
@@ -384,10 +201,6 @@ mod RxPacket {
             else => @Invalid()
         }
     }
-    // ---- data arrival pulse -------------------------------------------
-    //> Pulsed data record (@Valid for one cycle on capture, serving
-    //> as both the arrival strobe and the struct payload for
-    //> consumers that register the fields themselves).
     outgoing dt : Valid[DataRec] {
         it := if {
             when core.dt_strobe => @Valid(match core.data_rec {
@@ -401,78 +214,41 @@ mod RxPacket {
             else => @Invalid()
         }
     }
-    //> Flopped payload head window, packet bytes 0..7 (consumers that
-    //> need several bytes AT ONCE -- the EP0 request latch,
-    //> SET_LINE_CODING -- cannot use the one-at-a-time RAM port).
     outgoing dt_head : Word[64] {
         it := core.dt_head
     }
-    //> Payload RAM registered read (usb::RxRam.rd): present dt_rd_addr,
-    //> the byte is here the NEXT clock.
     outgoing dt_rd_data : Word[8] {
         it := core.dt_rd_data
     }
 
-    //> 1-clock pulse: a handshake record was latched this edge.
     outgoing hs_valid : Bit {
         it := core.hs_strobe
     }
-    //> Handshake PID (ACK 2 / NAK A / STALL E).
     outgoing hs_pid : Word[4] {
         it := hs_p->pid
     }
 }
 
-//> usb_packet_core -- the packet engine behind usb::RxPacket: the
-//> sync/PID/bit counting, the payload RAM and its write strobe, the
-//> CRC LFSRs and the end-of-packet capture decisions
-//> (tok_cap/sof_cap/hs_cap/dat_cap).  The record mods
-//> (usb::RxTokenRec / usb::RxDataRec / usb::RxHandshakeRec) are
-//> instantiated here, fed from this module's (otherwise private)
-//> shared state, and their flat outputs pass through to the facade.
-//>
-//> FSM + counting: IDLE -> (sop) -> SYNC (skip the 8 sync bits) ->
-//> BODY (PID section, then token or data section) -> (eop) -> IDLE.
-//> nb counts PID-section bits (sync 0..7 ignored, PID byte 0..7,
-//> token data 8..18, crc5 wire bits 19..23, parked at 24 in the data
-//> section); n3 is the data-section bit-in-byte index (0..7,
-//> wrapping), with bc counting complete bytes (payload + the 2
-//> trailing crc16 wire bytes, subtracted at EOP by usb::RxDataRec).
-//> Bad packets are silent: every cap is qualified by !bad, so no
-//> strobe ever fires.
+//> `RxPacketCore` is the synchronous FSM that classifies each packet by PID
+//> family, checks PID complement and CRC5/CRC16, and streams data payload
+//> straight into RxRam, deferring record emission to EOP so only intact,
+//> validated packets are ever reported upstream.
 mod RxPacketCore {
-    //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
     incoming reset : Bit
-    //> Bus reset strobe from usb::RxPhy (SE0 held >= 2.5 us): flushes
-    //> everything, including partial packet state.
     incoming bus_reset : Bit
-    //> Decoded (NRZI-decoded, bit-unstuffed) data bit stream: one
-    //> @Valid payload per packet bit (stuffed bits dropped outright).
     incoming inp : Valid[Bit]
-    //> 1-clock pulse: start of packet (J->K from idle).
     incoming sop : Bit
-    //> 1-clock pulse: end of packet (SE0 held ~1.75 bit times).
     incoming eop : Bit
-    //> Sticky per-packet error from usb::RxPhy (stuff violation or
-    //> illegal line state); kills the packet.
     incoming pkt_err : Bit
-    //> Payload RAM read address (the rx-push byte index in the core;
-    //> present this clock, the byte is on dt_rd_data the next).
     incoming dt_rd_addr : Word[6]
 
-    // ---- unpack the inp stream -----------------------------------------
-    //> The decoded bit: the payload of `inp` (don't-care while
-    //> bit_valid is low).
     wire bit_i : Bit {
         it := match inp {
             with @Valid(b)  => b
             with @Invalid() => false
         }
     }
-    //> 1-clock strobe: bit_i is a real packet bit this cycle (the
-    //> @Valid tag of `inp`).
     wire bit_valid : Bit {
         it := match inp {
             with @Valid(?)  => true
@@ -480,37 +256,14 @@ mod RxPacketCore {
         }
     }
 
-    // ---- capture helpers, wires ----------------------------------------
 
-    //> PID capture value on this cycle (shift bit_i in at the bottom;
-    //> wire order = LSB first).
     wire pid_new : Word[8] {
         it := word(bit_i, pid_r[8..1])
     }
-    //> Byte-complete write strobe (registered inputs only: n3/st/sec
-    //> are regs; bit_valid/pkt_err are registered upstream in
-    //> usb::RxPhy).
     wire dt_wr : Bit {
         it := bit_valid && !pkt_err && (st == #Body) && sec && (n3 == 7w3)
     }
 
-    // ---- byte-write pipeline stage --------------------------------------
-    // The byte write is REGISTERED before it reaches the payload RAM
-    // and the head window (48 MHz timing: the dt_wr cone used to run
-    // on through the RAM write enable into the head-window clock
-    // enables, a chain stretched between the bit engine, the block
-    // RAM site and the EP0 decoder).  The write lands one clock after
-    // the byte completes.  That is free:
-    //
-    // - the data needs no register: on the dt_wr edge bshift takes the
-    //   completed byte, and it holds until the next bit (bit_valid
-    //   never fires on consecutive clocks; sop cannot coincide with
-    //   it), so bshift IS the write data in the write cycle;
-    // - every reader waits for EOP (>= 7 clks of SE0 after the last
-    //   bit), so the late write is long done before anything reads.
-    //
-    //> Registered payload RAM write enable.  Writes beyond byte 63
-    //> are dropped (bc[6]).
     reg ram_write_r : Bit {
         initial it <= false
         it <= if {
@@ -518,15 +271,10 @@ mod RxPacketCore {
             else => dt_wr && !bc[6]
         }
     }
-    //> Payload RAM write address for the registered write: bc as of
-    //> the byte-complete cycle (bc itself increments on that edge).
-    //> Free-running; only read in the write cycle.
     reg ram_write_addr_r : Word[6] {
         initial it <= 0w6
         it <= bc[6..0]
     }
-    //> Registered one-hot head-window enables: bit k is high for the
-    //> one clock after packet byte k (k < 8) completed.
     reg head_write_r : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -538,10 +286,6 @@ mod RxPacketCore {
         }
     }
 
-    // ---- CRC LFSRs ----------------------------------------------------
-    //> CRC5 advances on token bits nb = 8..23 (data + received crc5
-    //> wire bits; residual 5'h0C).  NOT gated by pkt_err: a bad
-    //> packet's residual is never sampled.
     mod crc5 of crc::Crc5 {
         it.clock   := clock
         it.reset   := sop || reset || bus_reset
@@ -549,8 +293,6 @@ mod RxPacketCore {
         && (nb >= 8w5) && (nb < 24w5)
         it.din     := bit_i
     }
-    //> CRC16 advances on every data-section bit (payload + received
-    //> crc16 wire bits; residual 16'h800D).
     mod crc16 of crc::Crc16 {
         it.clock := clock
         it.reset := sop || reset || bus_reset
@@ -558,16 +300,6 @@ mod RxPacketCore {
         it.din   := bit_i
     }
 
-    // ---- registered helpers --------------------------------------------
-    //> Each ends at its OWN register so the wide compares stay out of
-    //> the capture strobes' cones (48 MHz timing; the caps are
-    //> consumed only at EOP, >= 8 clks after the last bit, so the +1
-    //> clock on each is free).  Computed every cycle from registered
-    //> inputs; mid-packet values are harmless (only read at EOP).
-    //>
-    //> bc == 66 registered (the over-length hit), split so no 7-bit
-    //> compare rides bc's D-cone: bits 6..3 == 0100 and bits 2..0 ==
-    //> 010 (66 = 0b1000010).
     reg bc_is_66_r : Bit {
         initial it <= false
         it <= if {
@@ -575,9 +307,6 @@ mod RxPacketCore {
             else => (bc[7..3] == 4w4) && (bc[3..0] == 2w3)
         }
     }
-    //> PID check failure ({~pid, pid}: low nibble != ~high nibble,
-    //> i.e. the nibbles XOR != 1111), registered one clock before it
-    //> sets `bad`.
     reg pid_bad_r : Bit {
         initial it <= false
         it <= if {
@@ -586,8 +315,6 @@ mod RxPacketCore {
             && ((pid_new[4..0] ^ pid_new[8..4]) != 15w4)
         }
     }
-    //> Over-length data hit registered (67th byte = bc == 66 with a
-    //> byte completing): feeds `bad`, +1 clock.
     reg bc66_hit_r : Bit {
         initial it <= false
         it <= if {
@@ -596,8 +323,6 @@ mod RxPacketCore {
             && (n3 == 7w3) && (bc == 66w7)
         }
     }
-    //> CRC5 residual compare (5'h0C), registered: the 5-bit equality
-    //> tree ends at its own flop instead of riding tk_crc_ok's cone.
     reg crc5_res_r : Bit {
         initial it <= false
         it <= if {
@@ -605,7 +330,6 @@ mod RxPacketCore {
             else => crc5.crc == 12w5
         }
     }
-    //> CRC16 residual compare (16'h800D), registered likewise.
     reg crc16_res_r : Bit {
         initial it <= false
         it <= if {
@@ -614,11 +338,6 @@ mod RxPacketCore {
         }
     }
 
-    //> Flat sticky per-packet error, plain D (no clock enable): set on
-    //> a stuff error (inline), a bad PID or an over-length byte (the
-    //> registered hits above, +1 clock); cleared at sop and by reset.
-    //> A bad packet is silent: every cap is qualified by !bad, so no
-    //> strobe ever fires.
     reg bad : Bit {
         initial it <= false
         it <= if {
@@ -628,9 +347,6 @@ mod RxPacketCore {
         }
     }
 
-    // ---- FSM ------------------------------------------------------------
-    //> IDLE -> (sop) -> SYNC (skip the 8 sync bits) -> BODY (PID
-    //> section, then token or data section) -> (eop) -> IDLE.
     reg st : RxPktState {
         initial it <= #Idle
         it <= if {
@@ -642,9 +358,6 @@ mod RxPacketCore {
         }
     }
 
-    //> PID/token-section bit index: sync 0..7 (ignored), PID byte
-    //> 0..7, token data 8..18, crc5 wire bits 19..23; parked at 24 in
-    //> the data section (and reached at EOP for a well-formed token).
     reg nb : Word[5] {
         initial it <= 0w5
         it <= if {
@@ -653,11 +366,7 @@ mod RxPacketCore {
             when bit_valid && !pkt_err match st {
                 with #Sync => mux(it == 7w5, 0w5, it + 1w5)
                 with #Body if {
-                    // data section: parked at 24
                     when sec     => it
-                    // last PID bit: classify the packet from the low 2
-                    // PID bits (11 = data -> park at 24; else token/
-                    // handshake bits start at 8)
                     when it == 7w5 => mux(pid_new[2..0] == 3w2, 24w5, 8w5)
                     else           => it + 1w5
                 }
@@ -667,7 +376,6 @@ mod RxPacketCore {
         }
     }
 
-    //> Data-section bit-in-byte index (0..7, wraps mod 8).
     reg n3 : Word[3] {
         initial it <= 0w3
         it <= if {
@@ -684,8 +392,6 @@ mod RxPacketCore {
         }
     }
 
-    //> The PID byte, FROZEN after the PID section (it classifies the
-    //> packet at EOP; the token/crc bits never touch it).
     reg pid_r : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -697,8 +403,6 @@ mod RxPacketCore {
         }
     }
 
-    //> The 11 token bits, shift-up capture (LSB first): at EOP,
-    //> addr = tk_sh[6:0], endp = tk_sh[10:7], frame = tk_sh[10:0].
     reg tk_sh : Word[11] {
         initial it <= 0w11
         it <= if {
@@ -711,8 +415,6 @@ mod RxPacketCore {
         }
     }
 
-    //> Data-section byte assembly shifter: holds the completed byte in
-    //> the clock after dt_wr (the registered write's data).
     reg bshift : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -724,8 +426,6 @@ mod RxPacketCore {
         }
     }
 
-    //> Byte count in the data section: payload bytes + the 2
-    //> trailing crc16 wire bytes (subtracted at EOP).
     reg bc : Word[7] {
         initial it <= 0w7
         it <= if {
@@ -737,8 +437,6 @@ mod RxPacketCore {
         }
     }
 
-    //> Section flag: 0 = PID section, 1 = data section (set when the
-    //> PID low bits say 11).
     reg sec : Bit {
         initial it <= false
         it <= if {
@@ -751,17 +449,6 @@ mod RxPacketCore {
         }
     }
 
-    // ---- capture candidates --------------------------------------------
-    //> The (wide) end-of-packet capture conditions, precomputed at the
-    //> last relevant BIT clock and held until EOP (no bit_valid clks
-    //> fire during SE0/EOP, so a hold is safe; any further decoded bit
-    //> clears them, so over-long packets stay silent).  The EOP-edge
-    //> strobes then close over 2-3 shallow inputs instead of the whole
-    //> bit-counting tree.
-    //>
-    //> Registered shared qualify for the PID-section caps (+1 clock: the
-    //> caps are consumed only at EOP >= 8 clks later, so it is free).
-    //> A same-cycle pkt_err is re-checked inline in every cap.
     reg q_pid_r : Bit {
         initial it <= false
         it <= if {
@@ -771,7 +458,6 @@ mod RxPacketCore {
             else => it
         }
     }
-    //> Registered shared qualify for the data-section cap, ditto.
     reg q_dat_r : Bit {
         initial it <= false
         it <= if {
@@ -782,8 +468,6 @@ mod RxPacketCore {
         }
     }
 
-    //> Token cap: last token bit (nb == 23) with token-class PID low
-    //> bits (01).
     reg tok_cap : Bit {
         initial it <= false
         it <= if {
@@ -795,7 +479,6 @@ mod RxPacketCore {
             else => it
         }
     }
-    //> SOF cap: token cap plus PID value 5 (the frame number case).
     reg sof_cap : Bit {
         initial it <= false
         it <= if {
@@ -808,9 +491,6 @@ mod RxPacketCore {
             else => it
         }
     }
-    //> Handshake cap: last PID bit (nb == 7) with handshake-class low
-    //> bits (00 or 10) and the {~pid, pid} check inline (bad is not
-    //> visible yet at this edge -- it comes via the +1-clock pid_bad_r).
     reg hs_cap : Bit {
         initial it <= false
         it <= if {
@@ -824,10 +504,6 @@ mod RxPacketCore {
             else => it
         }
     }
-    //> Data cap: byte-aligned last bit (n3 == 7) with dat_bc_ok_r
-    //> (bc in 1..65: at least 2 bytes total at EOP, and one more byte
-    //> would still fit the 64-byte payload RAM -- the bc == 66
-    //> overflow is gated via the registered bc_is_66_r).
     reg dat_cap : Bit {
         initial it <= false
         it <= if {
@@ -838,10 +514,6 @@ mod RxPacketCore {
             else => it
         }
     }
-    //> Registered byte-count admission for dat_cap (bc in 1..65 as of
-    //> the last bit); NOT cleared at sop (holds through, since a
-    //> sop-edge recompute would drag bc's D-cone into the strobe
-    //> path).
     reg dat_bc_ok_r : Bit {
         initial it <= false
         it <= if {
@@ -852,13 +524,6 @@ mod RxPacketCore {
         }
     }
 
-    // ---- payload storage -----------------------------------------------
-    //> The payload RAM instance (block RAM, off the fabric: one write
-    //> port + one registered read -- see usb::RxRam above).  The write
-    //> is the registered stage above (one clock after the byte
-    //> completes).  Writes beyond byte 63 are dropped (bc[6]:
-    //> over-length packets set bad via bc66_hit_r, so dt_valid never
-    //> fires and no consumer ever sees a truncated payload).
     mod ram of RxRam {
         it.clock := clock
         it.we    := ram_write_r
@@ -867,10 +532,6 @@ mod RxPacketCore {
         it.ra    := dt_rd_addr
     }
 
-    // ---- record captures -------------------------------------------
-    //> The three record mods.  They read this module's shared
-    //> state (pid_r / tk_sh / bc / the caps / the CRC verdicts)
-    //> and latch their records at EOP.
     mod tokrec of RxTokenRec {
         it.clock     := clock
         it.reset     := reset
@@ -882,8 +543,6 @@ mod RxPacketCore {
         it.sh        := tk_sh
         it.crc5_res  := crc5_res_r
     }
-    //> The held token record (until the next token) + its arrival
-    //> strobe.
     outgoing tok_rec   : Valid[TokenRec] {
         it := tokrec.rec
     }
@@ -891,11 +550,6 @@ mod RxPacketCore {
         it := tokrec.strobe
     }
 
-    // ---- data record -------------------------------------------------
-    //> The data record + head window live in usb::RxDataRec; this
-    //> instance feeds them the shared packet state (the frozen PID,
-    //> the data-section byte count, the registered head-window
-    //> enables, the completed byte and the CRC16 verdict).
     mod datarec of RxDataRec {
         it.clock          := clock
         it.reset          := reset
@@ -908,31 +562,21 @@ mod RxPacketCore {
         it.completed_byte := bshift
         it.crc16_res      := crc16_res_r
     }
-    //> The held data record (until the next data packet) + its
-    //> arrival strobe.
     outgoing data_rec  : Valid[DataRec] {
         it := datarec.rec
     }
     outgoing dt_strobe : Bit {
         it := datarec.strobe
     }
-    //> Flopped payload head window, packet bytes 0..7 (consumers that
-    //> need several bytes AT ONCE -- the EP0 request latch,
-    //> SET_LINE_CODING -- cannot use the one-at-a-time RAM port).
     outgoing dt_head : Word[64] {
         it := word(datarec.head7, datarec.head6, datarec.head5,
         datarec.head4, datarec.head3, datarec.head2,
         datarec.head1, datarec.head0)
     }
-    //> Payload RAM registered read (usb::RxRam.rd): present dt_rd_addr,
-    //> the byte is here the NEXT clock.
     outgoing dt_rd_data : Word[8] {
         it := ram.rd
     }
 
-    // ---- handshake record --------------------------------------------
-    //> The handshake record lives in usb::RxHandshakeRec; this
-    //> instance feeds it the frozen PID and the handshake cap.
     mod hsrec of RxHandshakeRec {
         it.clock     := clock
         it.reset     := reset
@@ -941,8 +585,6 @@ mod RxPacketCore {
         it.cap       := hs_cap
         it.pid_r     := pid_r
     }
-    //> The held handshake record (until the next handshake) + its
-    //> arrival strobe.
     outgoing hs_rec    : Valid[HsRec] {
         it := hsrec.rec
     }
@@ -952,45 +594,20 @@ mod RxPacketCore {
 
 }
 
-//> usb_token_record -- the token record, factored out of
-//> usb::RxPacketCore.  At a token packet's EOP (cap), latches the
-//> PID, the CRC5 verdict and the 11 token bits as a Valid[TokenRec]
-//> (per-field stale semantics: @Sof captures only the frame slot, a
-//> non-SOF token only addr/endp -- see the TokenRec doc).  The
-//> record HOLDS until the next token; `strobe` is the 1-clock
-//> arrival pulse.
+//> `RxTokenRec` latches the last valid token's address/endpoint/frame so an
+//> incoming SOF (which carries only a frame number) can update just the
+//> frame field while the device address and endpoint persist unchanged.
 mod RxTokenRec {
-    //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
     incoming reset : Bit
-    //> Bus reset strobe from usb::RxPhy (SE0 held >= 2.5 us): flushes
-    //> the record.
     incoming bus_reset : Bit
-    //> 1-clock pulse: end of packet (SE0 held ~1.75 bit times).
     incoming eop : Bit
-    //> Capture decision from usb::RxPacketCore (the token cap).
     incoming cap : Bit
-    //> The SOF variant of the cap (the token bits are a frame number).
     incoming sof_cap : Bit
-    //> The frozen PID byte.
     incoming pid_r : Word[8]
-    //> The 11 captured token bits (LSB first).
     incoming sh : Word[11]
-    //> Registered CRC5 residual verdict.
     incoming crc5_res : Bit
 
-    //> The latched record: @Valid from the token's EOP until the next
-    //> token latches over it (reset / bus_reset -> @Invalid).
-    //> Per-field stale semantics preserved: @Sof captures only the
-    //> frame slot (the mux keeps the previous addr/endp), a non-SOF
-    //> token captures only addr/endp + pid + crc_ok (the mux keeps
-    //> the previous frame).  The held struct value feeds back into
-    //> its own D-cone exactly as the flat regs' else => it did.
-    //>
-    //> The held field extracts end in wires (not inline matches in
-    //> the struct literal) to keep every line 4-space-multiple
-    //> indented.
     wire held_addr   : Word[7] {
         it := match rec {
             with @Valid(t) => t->addr
@@ -1023,7 +640,6 @@ mod RxTokenRec {
             else => it
         }
     }
-    //> 1-clock pulse: a token record was latched this edge.
     outgoing reg strobe : Bit {
         initial it <= false
         it <= if {
@@ -1033,29 +649,17 @@ mod RxTokenRec {
     }
 }
 
-//> usb_handshake_record -- the handshake record, factored out of
-//> usb::RxPacketCore.  At a handshake's EOP (cap), latches the PID
-//> as a Valid[HsRec]; nothing follows the PID byte on the wire.  The
-//> record HOLDS until the next handshake; `strobe` is the 1-clock
-//> arrival pulse.
+//> `RxHandshakeRec` latches the handshake PID exactly once at end-of-packet,
+//> turning a transient on-wire token into a held record so downstream
+//> consumers (which run later than the packet) can still see the ACK/NAK.
 mod RxHandshakeRec {
-    //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
     incoming reset : Bit
-    //> Bus reset strobe from usb::RxPhy (SE0 held >= 2.5 us): flushes
-    //> the record.
     incoming bus_reset : Bit
-    //> 1-clock pulse: end of packet (SE0 held ~1.75 bit times).
     incoming eop : Bit
-    //> Capture decision from usb::RxPacketCore (the handshake cap).
     incoming cap : Bit
-    //> The frozen PID byte.
     incoming pid_r : Word[8]
 
-    //> The latched record: @Valid from the handshake's EOP until the
-    //> next handshake latches over it (reset / bus_reset ->
-    //> @Invalid).
     outgoing reg rec : Valid[HsRec] {
         initial it <= @Invalid()
         it <= if {
@@ -1064,7 +668,6 @@ mod RxHandshakeRec {
             else => it
         }
     }
-    //> 1-clock pulse: a handshake record was latched this edge.
     outgoing reg strobe : Bit {
         initial it <= false
         it <= if {
@@ -1074,47 +677,22 @@ mod RxHandshakeRec {
     }
 }
 
-//> usb_data_record -- the data record + the flopped payload head
-//> window, factored out of usb::RxPacketCore.  At a data packet's
-//> EOP (cap), latches the PID, the payload length (bc - 2: the 2
-//> crc16 wire bytes drop out) and the CRC16 verdict as a
-//> Valid[DataRec]; the record HOLDS until the next data packet, and
-//> `strobe` is the 1-clock arrival pulse.  Also owns the flopped payload head window (bytes 0..7 -- eight
-//> SEPARATE byte-regs: each byte's enable is its own REGISTERED
-//> one-hot bit from usb::RxPacketCore (head_write, one clock after
-//> the byte completes) and its D is completed_byte directly, so no
-//> decode sits in the clock-enable path).  A bad packet's payload is
-//> still written; the record just never fires for it.
+//> `RxDataRec` freezes a data packet's outcome (PID, payload length after
+//> the two CRC bytes, CRC pass/fail) at end-of-packet so the byte stream
+//> can be processed after the wire event, and keeps the first payload
+//> bytes in head registers for immediate header dispatch.
 mod RxDataRec {
-    //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (core reset from UsbController).
     incoming reset : Bit
-    //> Bus reset strobe from usb::RxPhy (SE0 held >= 2.5 us): flushes
-    //> the record and the head window.
     incoming bus_reset : Bit
-    //> 1-clock pulse: end of packet (SE0 held ~1.75 bit times).
     incoming eop : Bit
-    //> Capture decision from usb::RxPacketCore (the data cap).
     incoming cap : Bit
-    //> The frozen PID byte.
     incoming pid_r : Word[8]
-    //> Data-section byte count (payload bytes + the 2 trailing crc16
-    //> wire bytes; the length subtracts them back out at EOP).
     incoming bc : Word[7]
-    //> Registered one-hot head-window enables (usb::RxPacketCore's
-    //> head_write_r): bit k is high for the one clock after packet
-    //> byte k completed.
     incoming head_write : Word[8]
-    //> The data-section byte that just completed (valid in the
-    //> head_write cycle).
     incoming completed_byte : Word[8]
-    //> Registered CRC16 residual verdict.
     incoming crc16_res : Bit
 
-    //> The latched record: @Valid from the data packet's EOP until
-    //> the next data packet latches over it (reset / bus_reset ->
-    //> @Invalid).
     outgoing reg rec : Valid[DataRec] {
         initial it <= @Invalid()
         it <= if {
@@ -1127,7 +705,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> 1-clock pulse: a data record was latched this edge.
     outgoing reg strobe : Bit {
         initial it <= false
         it <= if {
@@ -1136,11 +713,6 @@ mod RxDataRec {
         }
     }
 
-    // ---- flopped payload head window ------------------------------------
-    //> Packet bytes 0..7: each byte's enable is its own registered
-    //> head_write bit and its D is completed_byte directly.  A bad
-    //> packet's payload is still written; the record just never
-    //> fires for it.
     outgoing reg head0 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1149,7 +721,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 1.
     outgoing reg head1 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1158,7 +729,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 2.
     outgoing reg head2 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1167,7 +737,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 3.
     outgoing reg head3 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1176,7 +745,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 4.
     outgoing reg head4 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1185,7 +753,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 5.
     outgoing reg head5 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1194,7 +761,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 6.
     outgoing reg head6 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1203,7 +769,6 @@ mod RxDataRec {
             else => it
         }
     }
-    //> Packet byte 7.
     outgoing reg head7 : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1214,58 +779,24 @@ mod RxDataRec {
     }
 }
 
-//> The two sync FIFOs.  Port/behavior contract: the FIFO has NO
-//> internal protection -- wr_en must be pre-gated with !full and
-//> rd_en with !empty by the caller; the enables carry no count
-//> terms, so the count compares never sit in a write/read
-//> clock-enable cone (a hard requirement at 48 MHz).  Both call
-//> sites comply (usb::UsbUart below): the rx push gate (!rxfifo.full
-//> inside rx_push_run) and pop gate (!rxfifo.empty inside rx_pop_d)
-//> sit in the strobe pipeline's registers' next-state, the tx write
-//> gate is the registered txfifo_wr_d (= tx_strobe && !txfifo.full),
-//> and the tx FIFO's only popper -- the snapshot loader -- pops
-//> exactly the start-time min(count,64), so it can never meet empty
-//> mid-load.  Simultaneous push+pop is supported; count is 7 bits
-//> wide regardless of depth.
-//>
-//> The 16-deep x 8-bit tx FIFO: `memory` storage with a
-//> combinational head -- rd_data is mem[rd_ptr], valid the whole
-//> cycle, so the snapshot loader captures it into SnapRam on the
-//> same edge it pops (rd_en and snapram.we fire together).  A read
-//> of the address written in the same cycle sees the old value
-//> (read-before-write), matching the old ext body's non-blocking
-//> write + combinational read.
+//> `TxFifo` decouples byte producers from the bit-serial USB transmitter,
+//> absorbing bursts so transmit pacing is never limited by the producer;
+//> its small size reflects that the consumer drains at a predictable rate.
 mod TxFifo {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset: clears both pointers and the count (the
-    //> caller passes reset || bus_reset).
     incoming reset : Bit
-    //> Push strobe: wr_data is stored at the next posedge.  The
-    //> caller pre-gates with !full (the FIFO has no internal
-    //> protection); here that gate is the registered txfifo_wr_d.
     incoming wr_en : Bit
-    //> Byte to store at the push edge.
     incoming wr_data : Word[8]
-    //> Pop strobe: the head is removed at the next posedge.  The
-    //> caller pre-gates with !empty; here the only popper is the
-    //> snapshot loader, one byte per clock during a bulk-IN load.
     incoming rd_en : Bit
-    //> The head byte, combinational -- valid the whole cycle, so the
-    //> snapshot loader captures it into SnapRam on the same edge it
-    //> pops (rd_en and snapram.we fire together).
     outgoing rd_data : Word[8] {
         it := mem[dyn rd_ptr]
     }
-    //> Bytes stored (0..16).
     outgoing count : Word[7] {
         it := cnt
     }
-    //> Full (count == 16).
     outgoing full : Bit {
         it := cnt == 16w7
     }
-    //> Empty (count == 0).
     outgoing empty : Bit {
         it := cnt == 0w7
     }
@@ -1298,10 +829,6 @@ mod TxFifo {
         }
     }
 
-    //> 16 slots of 8 bits.  One write site, guarded by wr_en only
-    //> (no cnt terms in the enable cone).  The memory itself has no
-    //> reset: the caller never pops an empty queue, so unwritten
-    //> slots are never read.
     memory mem[16] : Word[8] {
         if {
             when wr_en {
@@ -1311,50 +838,25 @@ mod TxFifo {
     }
 }
 
-//> The 64-deep x 8-bit bulk-OUT rx FIFO: `memory` storage with the
-//> registered free-running read port (keeps the per-byte write-decode
-//> cones off the fabric, at the cost of a one-clock-delayed rd_data).
-//> 64 deep, not 16: a max-size (64 B) bulk-OUT packet must be
-//> absorbed atomically under the whole-packet-must-fit admission
-//> rule (endpoint::Serial NAKs an OUT that does not fit whole), which a
-//> 16-deep FIFO could never accept.
+//> `RxFifo` absorbs a full received packet burst from the fixed-rate USB
+//> side so the slower byte-stream consumer can drain at its own pace;
+//> its depth matches one maximum-size packet, letting producers back off
+//> on full rather than dropping bytes.
 mod RxFifo {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset: clears both pointers and the count (the
-    //> caller passes reset || bus_reset).
     incoming reset : Bit
-    //> Push strobe: wr_data is stored at the next posedge.  The
-    //> caller pre-gates with !full -- the gate lives in rx_push_run's
-    //> next-state and the strobe is retimed one clock into
-    //> rx_push_run_d (the FIFO has no internal protection).
     incoming wr_en : Bit
-    //> Byte to store at the push edge (the payload RAM's registered
-    //> read, paired with the strobe one clock later).
     incoming wr_data : Word[8]
-    //> Pop strobe: the head is removed at the next posedge.  The
-    //> caller pre-gates with !empty (plus a one-clock bubble that
-    //> blocks a pop in the cycle after the last byte's pop, so the
-    //> 7-bit count can never underflow -- see rx_pop_d).
     incoming rd_en : Bit
-    //> The registered read output, trailing the read pointer by one
-    //> clock: while the FIFO sits idle it is the current head; the clock
-    //> after an rd_en pop it still holds the just-popped byte, and
-    //> the new head appears one clock later.  (The caller pairs the
-    //> popped byte with the delayed valid strobe -- rx_valid /
-    //> rx_data.)
     outgoing reg rd_data : Word[8] {
         it <= mem[dyn rd_ptr]
     }
-    //> Bytes stored (0..64).
     outgoing count : Word[7] {
         it := cnt
     }
-    //> Full (count == 64).
     outgoing full : Bit {
         it := cnt == 64w7
     }
-    //> Empty (count == 0).
     outgoing empty : Bit {
         it := cnt == 0w7
     }
@@ -1387,12 +889,6 @@ mod RxFifo {
         }
     }
 
-    //> 64 slots of 8 bits.  One write site, guarded by wr_en only
-    //> (no cnt terms in the enable cone).  The memory itself has no
-    //> reset: the caller never pops an empty queue, so unwritten
-    //> slots are never read.  A read of the address written in the
-    //> same cycle sees the old value (read-before-write), matching
-    //> the old ext body's non-blocking write + registered read.
     memory mem[64] : Word[8] {
         if {
             when wr_en {
@@ -1402,38 +898,16 @@ mod RxFifo {
     }
 }
 
-//> The bulk-IN snapshot RAM (64x8 over one iCE40 SB_RAM40_4K cell):
-//> at start time the snapshot loader pops min(count,64) bytes from the
-//> tx FIFO in here (one byte per clock), so an unacknowledged IN
-//> packet is retransmitted byte-identically until the host ACKs.
-//> The 7-bit ports index a 64-entry window of the cell's 256-deep
-//> space: writes are gated to !wa[6] (index >= 64 never writes), and
-//> a read index >= 64 lands on entries 64..127, which are NEVER
-//> written -- X in simulation (tb/sb_ram_sim.v), zero in the
-//> bitstream -- never an aliased byte from 0..63.  (The tx fetch
-//> index can lead the consumed bytes during the packet tail; the
-//> over-fetched byte is never serialized because tx_len caps the
-//> PHY, so the read value is harmless either way -- the
-//> never-written upper half just keeps an out-of-range fetch visibly
-//> X in simulation instead of silently aliasing a stored byte.)
+//> `SnapRam` provides a dual-port snapshot buffer so captured data can be
+//> written by the capture path while the read side fetches it independently;
+//> write is confined to the lower half of the block so reads from the
+//> rest of the RAM never collide with capture data.
 mod SnapRam {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Write enable: the snapshot loader's per-byte step strobe (one
-    //> byte per clock while it drains the tx FIFO).
     incoming we : Bit
-    //> Write address: the loader's store index, 0..63 (>= 64 is a
-    //> no-op -- the !wa[6] write gate).
     incoming wa : Word[7]
-    //> Write byte: the tx FIFO's popped head, captured on the same
-    //> edge as the pop (the tx FIFO's head is combinational).
     incoming wd : Word[8]
-    //> Read address: the tx byte fetch index (the registered copy of
-    //> TxPacket's fetch.addr); >= 64 hits the never-written upper
-    //> half.
     incoming ra : Word[7]
-    //> Registered read data: mem[ra] as of the previous posedge
-    //> (free-running read side: RE/RCLKE tied high, NORMAL mode).
     outgoing rd : Word[8]
 
     mod ram of ice40::SbRam40_4k {
@@ -1451,103 +925,40 @@ mod SnapRam {
     }
 }
 
-//> The descriptor ROM (256x8 initialized block RAM, registered sync
-//> read): contiguous pages -- sel0 device@0 (18 B), sel1 config@18
-//> (75 B), sel2 str0@93 (4 B), sel3 str1@97 (10 B), sel4 str2@107
-//> (32 B declared: bLength 0x20 -- 28 B of UTF-16 string data
-//> followed by zero pad up to the declared length).  Only sel0..4
-//> ever reach the ROM: GET_STATUS (sel6) bypasses it -- the tx
-//> producer mux in usb::UsbUart returns zero bytes for sel6 -- and
-//> sel5 does not exist (endpoint::Ep0 implements no line-coding request;
-//> an invalid GET_DESCRIPTOR select STALLs instead of starting a response).
-//> Contents come from mem/desc_rom.bin (@image, resolved
-//> relative to the project root; one raw byte per Word[8] slot in
-//> declaration order); reads are registered: present ra
-//> this clock, the byte is on rd the next clock.
+//> `DescRom` holds the immutable USB descriptor image (built from an
+//> external file at synthesis time) as a byte-addressed lookup, letting
+//> enumeration requests be served from a constant table instead of
+//> runtime logic.
 mod DescRom {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Read address: the latched response base (EP0 page start +
-    //> transfer offset, see rom_addr_r in usb::UsbUart) plus the
-    //> in-flight byte fetch index.
     incoming ra : Word[8]
-    //> Registered read data: mem[ra] as of the previous posedge.
     outgoing reg rd : Word[8] {
         it <= mem[dyn ra]
     }
 
-    //> 256 bytes of descriptors (raw binary image, one byte per slot).  The
-    //> Word[8] slots pack one byte each, so the file is the descriptor
-    //> table verbatim.
     @image("mem/desc_rom.bin")
     memory mem[256] : Word[8]
 }
 
-//> usb_uart -- the core top: descriptor ROM plumbing, token router,
-//> response arbiter, bulk snapshot loader, rx push, FIFOs +
-//> byte-stream loopback interface (the EP0 / Serial / unified-PHY /
-//> RxPacket instantiations live here too).  Every reg's
-//> next-state is a priority chain, and every registered-helper
-//> structure (the +1/+2-clock token strobes, the registered EP0 data
-//> strobe, the countdown terminations) is load-bearing -- see
-//> wiki/usb-uart.md.
-//> usb_token_router -- the token/data/handshake router.  Turns the
-//> shared packet-record outputs (rxpkt tk_*/dt_*/hs_*) into the
-//> per-endpoint strobes EP0, Serial and the EP2 NAK responder
-//> consume.
-//>
-//> Every strobe here is a REGISTER; the +1/+2-clock delays are
-//> load-bearing for the 48 MHz timing (see wiki/usb-uart.md).  The
-//> address compare + pid/endp decode feed ONE register's D-cone
-//> instead of fanning into every consumer's clock-enable logic, and
-//> no token or data packet can land inside a strobe's delay window
-//> (the inter-packet gap is >= 2 bit times = 8 clks).
+//> `UsbTokenRouter` is the demultiplexer that turns a shared decode of
+//> every incoming token into latched, endpoint-specific claims, so that
+//> each endpoint module sees only a stable "this transaction targets me"
+//> pulse instead of having to re-check CRC, address, and PID itself.
 mod UsbTokenRouter {
-    //> 48 MHz clock: 4 clock cycles per USB FS bit.
     incoming clock : Clock
-    //> Synchronous reset, active high (the core reset from
-    //> UsbController).
     incoming reset : Bit
-    //> Bus reset strobe (via the core): flushes the routing state.
     incoming bus_reset : Bit
-    //> The device's current address (ep0.dev_addr): only tokens whose
-    //> address matches route anywhere.
     incoming dev_addr : Word[7]
-    //> Packet assembler's pulsed token record (@Valid for exactly one
-    //> cycle on capture, serving as both the arrival strobe and the
-    //> struct payload; consumers that need stable field access between
-    //> packets register the struct fields themselves).
     incoming tk : Valid[TokenRec]
-    //> Packet assembler's pulsed data record (@Valid for one cycle
-    //> on capture, serving as both the arrival strobe and the struct
-    //> payload).
     incoming dt : Valid[DataRec]
-    //> Packet assembler handshake-record strobe (a handshake's EOP).
     incoming hs_valid : Bit
-    //> The packet assembler's held handshake record.
     incoming hs : Valid[HsRec]
-    //> EP0 router hints: a data packet is expected (ep0_busy), the
-    //> transfer is STALLed (ep0_stalling), a response is in flight
-    //> (ep0_wait_ack).
     incoming ep0_busy : Bit
-    //> The transfer is STALLed (qualifies the data-stage STALL
-    //> routing via last_out_ep0).
     incoming ep0_stalling : Bit
-    //> An EP0 response is in flight (the handshake goes to EP0).
     incoming ep0_wait_ack : Bit
-    //> Serial router hints: an OUT data packet is expected
-    //> (ser_busy), a response is in flight (ser_ack_wait).
     incoming ser_busy : Bit
-    //> A serial response is in flight (the handshake goes to serial).
     incoming ser_ack_wait : Bit
 
-    // ---- record field extraction (registered) ----------------------------
-    //> Registered copies of the pulsed token record's pid and endp
-    //> fields, captured on the arrival cycle (when tk is @Valid) and
-    //> held between packets for the per-endpoint decodes one clock
-    //> later.  This replaces the combinational field extraction from
-    //> the held struct, keeping the pid/endp decode in flip-flops
-    //> instead of one combinational path.
     reg tk_pid_r  : Word[4] {
         initial it <= 0w4
         it <= match tk {
@@ -1569,17 +980,6 @@ mod UsbTokenRouter {
         }
     }
 
-    // ---- token-valid gate ----------------------------------------------
-    //> The device answers only tokens whose CRC5 checks out AND whose
-    //> address matches its current dev_addr (starts 0; SET_ADDRESS
-    //> latches at status completion inside ep0).  SOF tokens decode
-    //> but are ignored.  The address compare + CRC check are
-    //> REGISTERED (+1 clock on the pulsed arrival -- well inside the
-    //> device turnaround budget): the match expression feeds ONE
-    //> register's D-cone instead of fanning into every consumer's
-    //> clock-enable logic.  The pid/endp fields are separately
-    //> registered (tk_pid_r/tk_endp_r) so the per-endpoint decodes
-    //> one clock later read from flip-flops.
     reg tok_v_r : Bit {
         initial it <= false
         it <= if {
@@ -1591,13 +991,6 @@ mod UsbTokenRouter {
         }
     }
 
-    //> The per-endpoint token strobes, REGISTERED one clock further
-    //> (the pid/endp decode otherwise stays combinational off tok_v_r
-    //> and lands in every consumer's register-enable cone; no token
-    //> can land in the delay -- the inter-packet gap is >= 2 bit
-    //> times = 8 clks).  ROUTING: pid 13w4 (SETUP) and 9w4 (IN) and
-    //> 1w4 (OUT) at endp 0w4 go to ep0; IN/OUT at endp 1w4 go to
-    //> serial; IN/OUT at endp 2w4 only feed ep2's NAK.
     outgoing reg ep0_tk_setup_r : Bit {
         initial it <= false
         it <= if {
@@ -1605,7 +998,6 @@ mod UsbTokenRouter {
             else => tok_v_r && (tk_pid_r == 13w4) && (tk_endp_r == 0w4)
         }
     }
-    //> 1-clock strobe: a valid IN token reached EP0 (endp 0).
     outgoing reg ep0_tk_in_r : Bit {
         initial it <= false
         it <= if {
@@ -1613,7 +1005,6 @@ mod UsbTokenRouter {
             else => tok_v_r && (tk_pid_r == 9w4) && (tk_endp_r == 0w4)
         }
     }
-    //> 1-clock strobe: a valid OUT token reached EP0 (endp 0).
     outgoing reg ep0_tk_out_r : Bit {
         initial it <= false
         it <= if {
@@ -1621,8 +1012,6 @@ mod UsbTokenRouter {
             else => tok_v_r && (tk_pid_r == 1w4) && (tk_endp_r == 0w4)
         }
     }
-    //> 1-clock strobe: a valid IN token reached the serial endpoint
-    //> (endp 1).
     outgoing reg ser_tk_in_r : Bit {
         initial it <= false
         it <= if {
@@ -1630,8 +1019,6 @@ mod UsbTokenRouter {
             else => tok_v_r && (tk_pid_r == 9w4) && (tk_endp_r == 1w4)
         }
     }
-    //> 1-clock strobe: a valid OUT token reached the serial endpoint
-    //> (endp 1).
     outgoing reg ser_tk_out_r : Bit {
         initial it <= false
         it <= if {
@@ -1639,8 +1026,6 @@ mod UsbTokenRouter {
             else => tok_v_r && (tk_pid_r == 1w4) && (tk_endp_r == 1w4)
         }
     }
-    //> 1-clock strobe: a valid IN token reached the notif endpoint
-    //> (endp 2; the arbiter NAKs it).
     outgoing reg ep2_tk_in_r : Bit {
         initial it <= false
         it <= if {
@@ -1648,8 +1033,6 @@ mod UsbTokenRouter {
             else => tok_v_r && (tk_pid_r == 9w4) && (tk_endp_r == 2w4)
         }
     }
-    //> 1-clock strobe: a valid OUT token reached the notif endpoint
-    //> (endp 2; the arbiter NAKs it).
     outgoing reg ep2_tk_out_r : Bit {
         initial it <= false
         it <= if {
@@ -1658,13 +1041,6 @@ mod UsbTokenRouter {
         }
     }
 
-    //> "last valid token was OUT-to-EP0": qualifies EP0's data-stage
-    //> STALL.  While EP0 stalls, the only data packet EP0 may own is
-    //> the stalled transfer's OWN data stage (its token was
-    //> OUT-to-EP0); every other data packet is left for serial or
-    //> ignored.  The token precedes its data packet back-to-back, so
-    //> this register is stable across the data packet; the next token
-    //> re-evaluates it.
     reg last_out_ep0 : Bit {
         initial it <= false
         it <= if {
@@ -1674,16 +1050,6 @@ mod UsbTokenRouter {
         }
     }
 
-    //> Data packet router: the module expecting a data packet owns
-    //> it.  EP0's strobe is REGISTERED one clock after arrival: the
-    //> rxpkt EOP outputs (dt_len = bc-2, dt_crc_ok = the 16-bit
-    //> residual compare) carry wide cones, so gating them into EP0's
-    //> accept enables in the arrival cycle is a long path.  Every
-    //> field EP0 reads holds until the next packet's EOP, so the
-    //> delayed read is bit-identical; the +1 clock is free (no token
-    //> can land in the delay).  Serial keeps the arrival-cycle strobe:
-    //> its accept decision is already registered one clock later
-    //> (dt_acc/dt_rej), so its cone is not critical.
     wire ep0_data_take : Bit {
         it := ep0_busy || (ep0_stalling && last_out_ep0)
     }
@@ -1693,9 +1059,6 @@ mod UsbTokenRouter {
             with @Invalid() => false
         }
     }
-    //> 1-clock strobe: a data packet was routed to EP0 (registered
-    //> one clock after the pulsed data arrival; the fields hold, so
-    //> the delayed read is bit-identical).
     outgoing reg ep0_dt_valid_r : Bit {
         initial it <= false
         it <= if {
@@ -1703,9 +1066,6 @@ mod UsbTokenRouter {
             else => ep0_dt_gate
         }
     }
-    //> Arrival-cycle strobe: a data packet was routed to the serial
-    //> endpoint (its accept decision registers one clock later, so
-    //> this stays unregistered).
     outgoing ser_dt_valid : Bit dependson dt, ep0_busy, ep0_stalling, ser_busy {
         it := match dt {
             with @Valid(?) => ser_busy && !ep0_data_take
@@ -1713,67 +1073,24 @@ mod UsbTokenRouter {
         }
     }
 
-    //> Handshake router: the module with a response in flight owns
-    //> it.
     outgoing ep0_hs_ack : Bit dependson hs_valid, hs, ep0_wait_ack {
         it := hs_valid && (hs_pid == 2w4) && ep0_wait_ack
     }
-    //> 1-clock pulse: an ACK handshake was routed to the serial
-    //> endpoint.
     outgoing ser_hs_ack : Bit dependson hs_valid, hs, ep0_wait_ack, ser_ack_wait {
         it := hs_valid && (hs_pid == 2w4) && !ep0_wait_ack && ser_ack_wait
     }
 }
 
-//> TxPacket -- the TX packet framer: turns the latched packet record
-//> (pid / len / byte stream) into the raw bit stream the engine
-//> serializes: sync pattern (00000001, bit 7 is the trailing 1), PID
-//> byte ({~pid[3:0], pid[3:0]}, LSB first), payload bytes (LSB
-//> first), then the 16 CRC16 wire bits (complemented, MSB first) for
-//> data PIDs -- handshake and token PIDs carry neither payload nor
-//> CRC.
-//>
-//> This mod sits ABOVE phy::TxPhy (wired by usb::Phy): the engine
-//> consumes one raw bit per non-stuffed bit time and pulses
-//> `consume`, and this mod answers with the next raw bit on
-//> `raw_bit`.  Everything packet-shaped lives here -- the packet
-//> geometry, the payload fetch socket, the CRC16 -- and nothing
-//> bit-time-shaped crosses down: the engine never sees a PID, a
-//> byte count or the fetch protocol, and this mod never sees a bit
-//> phase.  (The RX-side mirror: RxPacket sits above phy::RxPhy the
-//> same way.)
-//>
-//> Timeline contract: `raw_bit` is registered and stable for the
-//> whole 4-clock bit time whose end edge consumes it (the engine
-//> reads it there); `consume` advances the raw-bit index, the
-//> one-byte fetch pipeline and the CRC16, so the packer runs exactly
-//> one raw bit ahead of the wire.  The fetch socket's addr leads the
-//> byte being consumed by one byte so the core's producer mux can
-//> preload.
-//>
-//> (USB 2.0 §8.1: bytes/bits sent LSb first; §8.2/§7.1.10: SYNC field;
-//> §8.3.1: PID = type nibble + one's-complement check nibble;
-//> §8.4.4: data packet = PID + data + CRC)
+//> `TxPacket` is the single serialization engine for all outbound
+//> traffic: it emits the PID (with its complement), streams payload
+//> bytes from a fetch interface, appends the CRC16 only for data
+//> packets, and drives the PHY bit stream — letting the arbiter pick
+//> which response gets transmitted.
 pub mod TxPacket {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset (core reset from UsbController).
     incoming reset : Bit
-    //> The start record: @Valid for the 1-clock start strobe; the
-    //> payload (pid / len) is latched into the packet geometry at the
-    //> gated start below.
     incoming tx_start : Valid[TxRec]
 
-    //> The packet/bit seam to the serializer (see phy::TxBitStream).
-    //> `start` is the gated start strobe: tx_start seen while the
-    //> engine is `ready` (idle); it latches the packet geometry here
-    //> and starts the engine's guard.  `raw_bit` is @Valid per
-    //> packet raw bit, stable for the whole bit time whose end edge
-    //> consumes it, and @Invalid once the packet's raw bits are
-    //> exhausted (from the last consume through the EOP).  Each
-    //> `consume` pulse means the presented raw bit went onto the
-    //> wire: advance the raw-bit index, the fetch pipeline and the
-    //> CRC16.
     client socket tx of phy::TxBitStream
         where it.start dependson tx_start
     {
@@ -1782,55 +1099,34 @@ pub mod TxPacket {
             when raw_bit_valid => @Valid(raw_bit_r)
             else               => @Invalid()
         }
-        // The serializer's end-of-packet strobe crosses this socket,
-        // but the arbiter (not the framer) consumes it -- read off
-        // usbphy.tx.done at the top.
         unused it.done
     }
 
-    //> The payload fetch: the client half of the usb::FetchRequest
-    //> protocol (see the socketdef).  addr is the fetch preload hint
-    //> -- the payload byte one ahead of the byte currently being
-    //> consumed, as a byte address, byte-stable across every bit
-    //> time of a byte.  Holds 0 through the PID bit times (preloading
-    //> payload byte 0); for bit_count < 9 the subtraction wraps in
-    //> Word[10] (landing on 126/127, never read).  The server's
-    //> answer (data) lands in tx_byte_r via byte_load.
     client socket fetch of FetchRequest {
         it.addr := preload_bit[10..3]
     }
 
-    //> The start record's @Valid tag (the start strobe, before the
-    //> ready gate below).
     wire tx_start_valid : Bit {
         it := match tx_start {
             with @Valid(?) => true
             with @Invalid()       => false
         }
     }
-    //> The packet's PID (don't-care off the start; the geometry
-    //> registers consume it only under start_i).
     wire tx_pid : Pid {
         it := match tx_start {
             with @Valid(rec) => rec->pid
             with @Invalid()  => #Data0
         }
     }
-    //> The packet's payload byte count (ditto).
     wire tx_len : Word[7] {
         it := match tx_start {
             with @Valid(rec) => rec->len
             with @Invalid()  => 0w7
         }
     }
-    //> The gated start strobe (see the `start` port): the engine only
-    //> accepts a packet while idle, and the geometry below latches on
-    //> the same strobe the engine starts on.
     wire start_i : Bit {
         it := tx_start_valid && tx.ready
     }
-    //> The latched PID is a data packet (Data0/Data1): it carries a
-    //> payload + CRC16.  Handshake/token PIDs skip both.
     //> (USB 2.0 §8.3.5: data packets carry a CRC16; handshakes and
     //> tokens do not)
     wire is_data : Bit {
@@ -1840,8 +1136,6 @@ pub mod TxPacket {
             else        => false
         }
     }
-    //> Same test on the tx_pid INPUT (not pid_r): total_bits_r is
-    //> computed at the start edge, one cycle before pid_r is loaded.
     wire tx_pid_data : Bit {
         it := match tx_pid {
             with #Data0 => true
@@ -1849,36 +1143,18 @@ pub mod TxPacket {
             else        => false
         }
     }
-    //> bit_count mod 8: the bit index within the current byte.  For
-    //> the PID nibble selector (bit_count in 8..15) and the payload
-    //> bit selector ((bit_count-16) mod 8 == bit_count mod 8, so one
-    //> index serves both).
     wire bit_in_byte : Word[3] {
         it := bit_count[3..0]
     }
-    //> The complemented-nibble selector: bit_in_byte - 4 (0..3 when
-    //> bit_in_byte is 4..7).  A named wire because the Verilog
-    //> emitter cannot part-select a parenthesized expression.
     wire pid_comp_index : Word[3] {
         it := bit_in_byte - 4w3
     }
-    //> The latched PID as its underlying nibble, for the bit-selector
-    //> below (part-selects need a Word, not an enum).
     wire pid_bits : Word[4] {
         it := cast(pid_r)
     }
-    //> bit_count - 9: the preload-hint raw index (see fetch.addr).
-    //> A named wire for the same reason.
     wire preload_bit : Word[10] {
         it := bit_count - 9w10
     }
-    //> Raw bit f(bit_count): sync pattern (00000001, bit 7 is the
-    //> trailing 1), PID byte ({~pid[3:0], pid[3:0]}, LSB first),
-    //> payload (LSB first), CRC16 wire bits shifted MSB-first out of
-    //> crc_shift.  f() is evaluated against the registered bit_count
-    //> (stable for the whole 4-clock bit time) and lands in raw_bit_r
-    //> one clock later -- the compare/select chain and the engine's
-    //> stuff/NRZI tail land in separate cycles.
     wire raw_bit_c : Bit {
         it := if {
             when bit_count < 8w10 => bit_count == 7w10
@@ -1891,17 +1167,11 @@ pub mod TxPacket {
             else => false
         }
     }
-    //> The CRC16 wire bits, complemented (crc_wire[i] = ~crc[i]; the
-    //> MSB-first wire order comes from shifting crc_shift right, bit
-    //> 15 first).
     wire crc_wire : Word[16] {
         it := crc16.crc ^ 65535w16
     }
 
-    // ---- packet geometry, registered at start ------------------------
 
-    //> Payload raw-bit end index: 16 + 8*tx_len (payload raw bits are
-    //> f(16) .. f(payload_end_r - 1)).
     reg payload_end_r : Word[10] {
         initial it <= 0w10
         it <= if {
@@ -1910,10 +1180,6 @@ pub mod TxPacket {
             else => it
         }
     }
-    //> Total raw-bit count: payload_end_r + 16 CRC wire bits for data
-    //> PIDs, + 0 for everything else.  The raw_bit tag's compare
-    //> (bit_count < total_bits_r, see raw_bit_valid) reads this; in
-    //> registered form it IS the engine's end-of-packet flag.
     reg total_bits_r : Word[10] {
         initial it <= 0w10
         it <= if {
@@ -1922,7 +1188,6 @@ pub mod TxPacket {
             else => it
         }
     }
-    //> Armed PID.
     reg pid_r : Pid {
         initial it <= #Data0
         it <= if {
@@ -1932,17 +1197,6 @@ pub mod TxPacket {
         }
     }
 
-    //> Raw-bit index of the bit currently presented on `raw_bit`:
-    //> zeroed at start (the sync pattern's leading 0 -- the engine
-    //> consumes it at the guard->data edge) and advanced once per
-    //> `consume` pulse.  From the first Data bit time on this tracks
-    //> the old TxPhy bit_index exactly (bit_count == T+1 during bit
-    //> time T, stuffed bit times included, since they consume
-    //> nothing) while also being meaningful during the guard, where
-    //> the old engine hardcoded the first sync bit instead of
-    //> consuming it.  Out-of-range values (== total_bits_r after the
-    //> last consume) are never read: the raw_bit tag is @Invalid
-    //> there.
     reg bit_count : Word[10] {
         initial it <= 0w10
         it <= if {
@@ -1953,14 +1207,7 @@ pub mod TxPacket {
         }
     }
 
-    // ---- producer byte pipeline + CRC16 ------------------------------
 
-    //> Producer byte pipeline: the packer runs one raw bit ahead of
-    //> the wire (bit_count names the bit the engine consumes NEXT),
-    //> so this register stage splits the big producer mux (64:1
-    //> snapshot / descriptor ROM) out of the engine path.  Loaded
-    //> once per payload byte when byte_load opens the byte window,
-    //> and held stable through all eight bit times of its byte.
     reg tx_byte_r : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -1968,22 +1215,10 @@ pub mod TxPacket {
             else => it
         }
     }
-    //> raw_bit_c pipelined one clock (see raw_bit): stable for the
-    //> whole bit time whose end edge consumes it -- the engine reads
-    //> it there.
     reg raw_bit_r : Bit {
         initial it <= false
         it <= raw_bit_c
     }
-    //> The raw_bit tag, REGISTERED one clock behind the same compare:
-    //> bit_count < total_bits_r is a 10-bit compare (a carry chain),
-    //> and it must not sit in the engine's per-bit-time decision cone
-    //> (the stuff/NRZI tail reads the tag at every bit-time end
-    //> edge).  bit_count changes only at consume edges, so the flag
-    //> captured the previous cycle is exact from the 2nd clock of
-    //> every bit time, and the engine decides on the 4th -- +0 clock
-    //> latency, the compare cone ends at its own register.  (The old
-    //> TxPhy.bits_remain_r, moved next to the index it compares.)
     reg raw_bit_valid : Bit {
         initial it <= false
         it <= if {
@@ -1991,21 +1226,9 @@ pub mod TxPacket {
             else => bit_count < total_bits_r
         }
     }
-    //> The producer-byte window opened: bit_count mod 8 == 0 with the
-    //> index inside the payload -- the bit time that presents the
-    //> byte's first raw bit (the packer runs one bit ahead, so this
-    //> is the previous byte's last bit time).  tx_byte_r registers
-    //> the fetch answer (fetch.data) here; the first payload-bit
-    //> presentation samples the loaded byte from the next clock on,
-    //> and the engine's decision edge reads it a further 2 clocks
-    //> later.
     wire byte_load : Bit {
         it := raw_bit_valid && (bit_count[3..0] == 0w3) && (bit_count >= 16w10)
     }
-    //> The consumed raw bit, REGISTERED one clock: crc_shift's
-    //> load/shift timing keys off consume_r, because the CRC16's
-    //> final advance rides the consume edge itself (crc16.adv below)
-    //> and the load must wait that one clock for the final CRC.
     reg consume_r : Bit {
         initial it <= false
         it <= if {
@@ -2013,36 +1236,13 @@ pub mod TxPacket {
             else => tx.consume
         }
     }
-    //> bit_count is a data-PID payload raw bit (16 <= bit_count <
-    //> payload_end_r), REGISTERED one clock ahead: the two 10-bit
-    //> compares are carry chains, and they used to run on into the
-    //> clock enable of all 16 CRC16 flops (the tx-engine critical
-    //> path).  bit_count changes only at consume edges, so the flag
-    //> is exact at the consume edge that advances the CRC -- +0
-    //> clock latency, the compare cone ends at its own register.
     reg payload_window_r : Bit {
         initial it <= false
         it <= is_data && (bit_count >= 16w10) && (bit_count < payload_end_r)
     }
-    //> The CRC16 wire-bit shift register load: one clock after the
-    //> last payload raw bit's consume edge (consume_r) -- the LFSR
-    //> advanced with that bit on the consume edge itself (crc16.adv),
-    //> so the load waits this one clock for the final CRC.
-    //> bit_count == payload_end_r holds through the window between
-    //> the last payload consume and the first CRC-bit consume, and
-    //> consume_r is a 1-clock pulse, so this fires exactly once.
     wire crc_load : Bit {
         it := consume_r && (bit_count == payload_end_r)
     }
-    //> The CRC16 wire bits are SHIFTED out of this register instead
-    //> of muxed live from the LFSR: the raw-bit CRC branch would
-    //> otherwise compute 15 - (bit_count - payload_end_r) -- a
-    //> per-cycle 10-bit subtract + compare cone off the crc16 flops.
-    //> Loaded with the final wire-ordered CRC (crc_wire) one clock
-    //> after the last payload raw bit's consume edge, then shifted
-    //> right (MSB first) once per consumed raw bit; raw_bit_c's CRC
-    //> branch is a single register bit.  Shifting 0s during the sync
-    //> and PID (before the load) is harmless.
     reg crc_shift : Word[16] {
         initial it <= 0w16
         it <= if {
@@ -2053,13 +1253,6 @@ pub mod TxPacket {
         }
     }
 
-    //> Payload CRC16 (crc::Crc16).  Re-seeded by start_i; advances
-    //> one serial bit at each consume edge whose consumed raw bit is
-    //> a data-PID payload bit (the registered payload_window_r);
-    //> din is raw_bit_r = f(bit_count), the bit being consumed --
-    //> one advance per payload raw bit, in order, computed before
-    //> stuffing (stuffed bit times consume no raw bit, so they cost
-    //> no CRC advance either).
     //> (USB 2.0 §8.3.5.2: G(X) = X^16 + X^15 + X^2 + 1, all-ones
     //> seed; §8.3.5: CRC computed before stuffing, complemented and
     //> sent MSb first)
@@ -2071,45 +1264,23 @@ pub mod TxPacket {
     }
 }
 
-//> usb_arbiter -- the response arbiter.  EP0, Serial and the EP2 NAK
-//> responder all need the single tx PHY; requests never overlap in
-//> protocol order (one response per token/data packet), so a simple
-//> priority mux with an in-flight owner register suffices.
-//>
-//> The EP2 NAK strobe is REGISTERED (a combinational NAK off the
-//> token router would drag the whole token-decode cone into the tx
-//> engine's state logic; the response comes 1 clock later, still far
-//> inside the turnaround budget).  The owner/NAK state resets by
-//> reset ONLY, not bus_reset.
+//> `UsbArbiter` prevents transmit contention by letting exactly one
+//> pending responder (EP0 reply, serial endpoint reply, or an EP2 NAK)
+//> own the shared packetizer at a time, releasing ownership only when
+//> the transmission finishes.
 mod UsbArbiter {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high (the core reset).
     incoming reset : Bit
-    //> EP0's 1-clock response request + held response params.
     incoming ep0_req : Bit
-    //> EP0's held response PID (valid with ep0_req and after).
     incoming ep0_pid : Pid
-    //> EP0's held response length in bytes.
     incoming ep0_len : Word[7]
-    //> Serial's 1-clock response request + held response params.
     incoming ser_req : Bit
-    //> Serial's held response PID (valid with ser_req and after).
     incoming ser_pid : Pid
-    //> Serial's held response length in bytes.
     incoming ser_len : Word[7]
-    //> Router-gated EP2 token strobes: every token to the notif EP
-    //> gets a NAK.
     incoming ep2_tk_in : Bit
-    //> 1-clock strobe: a valid OUT token reached the notif endpoint.
     incoming ep2_tk_out : Bit
-    //> The tx PHY's done strobe (the in-flight response finished),
-    //> read off the phy boundary's tx socket done channel (see
-    //> phy::TxBitStream).
     incoming tx_done : Bit
 
-    //> Notif EP (EP2): the host polls it, the core never starts a
-    //> response from it -- every token gets a NAK.
     reg ep2_nak_req : Bit {
         initial it <= false
         it <= if {
@@ -2118,15 +1289,9 @@ mod UsbArbiter {
         }
     }
 
-    //> A response is pending: any requester raised its request.  This
-    //> mod reads it back (tx_owner's D) and packs it into the start
-    //> record below.
     wire resp_pend : Bit {
         it := ep0_req || ser_req || ep2_nak_req
     }
-    //> In-flight response owner: 0 none, 1 ep0, 2 serial, 3 ep2
-    //> (ep2 is the registered NAK, the else arm of the resp_pend
-    //> mux).
     outgoing reg tx_owner : Word[2] {
         initial it <= 0w2
         it <= if {
@@ -2140,9 +1305,6 @@ mod UsbArbiter {
             else => it
         }
     }
-    //> The tx start record: the strobe (@Valid) plus the response
-    //> the tx engine launches (EP2 always NAKs: #Nak, len 0).  The
-    //> same strobe+payload idiom as the RX-side tk/dt records.
     outgoing tx_start : Valid[TxRec] dependson ep0_req, ep0_pid, ep0_len, ser_req, ser_pid, ser_len {
         it := if {
             when resp_pend => @Valid(${
@@ -2162,50 +1324,26 @@ mod UsbArbiter {
     }
 }
 
-//> usb_snapshot_loader -- the bulk-IN snapshot loader.  A fresh
-//> Serial start pops min(count,64) bytes from the tx FIFO into the
-//> snapshot RAM one byte per clock (byte 0 is first needed ~72+ clks
-//> after the start, so the load always wins the race).  Owns the
-//> snapshot RAM.
-//>
-//> Termination is a COUNTDOWN: rem loads the packet length at start and
-//> decrements once per popped byte; the last byte is being written
-//> when rem == 1 -- any(rem[7..1]), a 6-input OR into load_run's D.
-//> li's increment feeds only its own D.  Byte schedule: one pop per
-//> clock, snap[0..len-1] in order.
+//> `UsbSnapshotLoader` freezes a serial-EP response into a tiny snapshot
+//> RAM at tx_start time so the packet transmitter can fetch bytes at its
+//> own pace without contending with the live FIFO head, which would
+//> otherwise move (or empty) mid-packet.
 mod UsbSnapshotLoader {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high.
     incoming reset : Bit
-    //> Bus reset strobe (via the core): aborts a load in flight.
     incoming bus_reset : Bit
-    //> The tx start record (arbiter.tx_start): the @Valid tag is the
-    //> start strobe.
     incoming tx_start : Valid[TxRec]
-    //> Serial's response request + fresh-start strobe: the start is
-    //> a NEW bulk-IN packet (vs a retransmit of the pending snapshot).
     incoming ser_req : Bit
-    //> 1-clock strobe: the start is a NEW bulk-IN packet (vs a
-    //> retransmit of the pending snapshot); reloads the snapshot RAM
-    //> from the tx FIFO.
     incoming ser_fresh : Bit
-    //> The tx FIFO's head byte (combinational, valid the whole cycle):
-    //> captured into the snapshot RAM on each load step's edge, paired
-    //> with the pop.
     incoming fifo_head : Word[8]
-    //> The tx byte fetch index (the snapshot RAM's read address).
     incoming rd_addr : Word[7]
 
-    //> The arm record's @Valid tag (the strobe).
     wire tx_start_valid : Bit {
         it := match tx_start {
             with @Valid(?) => true
             with @Invalid()       => false
         }
     }
-    //> The armed packet's length (don't-care off the arm; consumed
-    //> only under arm_fresh).
     wire tx_len : Word[7] {
         it := match tx_start {
             with @Valid(rec) => rec->len
@@ -2213,13 +1351,9 @@ mod UsbSnapshotLoader {
         }
     }
 
-    //> A fresh bulk-IN arm: the arm strobe with serial's fresh-arm
-    //> strobe.
     wire arm_fresh : Bit {
         it := tx_start_valid && ser_req && ser_fresh
     }
-    //> The load-in-flight run flag (drives the tx FIFO's pop -- see
-    //> the tx FIFO banner for why the pop decision is registered).
     outgoing reg load_run : Bit {
         initial it <= false
         it <= if {
@@ -2229,7 +1363,6 @@ mod UsbSnapshotLoader {
             else => it
         }
     }
-    //> The snapshot write index.
     reg li : Word[7] {
         initial it <= 0w7
         it <= if {
@@ -2239,8 +1372,6 @@ mod UsbSnapshotLoader {
             else => it
         }
     }
-    //> The load countdown (termination test any(rem[7..1]) in
-    //> load_run's D).
     reg rem : Word[7] {
         initial it <= 0w7
         it <= if {
@@ -2250,9 +1381,6 @@ mod UsbSnapshotLoader {
             else => it
         }
     }
-    //> The snapshot RAM.  we fires on a load step -- not the arm
-    //> cycle, not reset -- so each write edge lands exactly where
-    //> load_run (and its gated pop) say it should.
     mod snapram of SnapRam {
         it.clock := clock
         it.we    := load_run && !arm_fresh && !(reset || bus_reset)
@@ -2260,55 +1388,24 @@ mod UsbSnapshotLoader {
         it.wd    := fifo_head
         it.ra    := rd_addr
     }
-    //> The snapshot RAM's read byte (the tx engine's serial-packet
-    //> payload source).
     outgoing snap_rd : Word[8] {
         it := snapram.rd
     }
 }
 
-//> usb_byte_stream -- the bulk byte-stream engine: the rx/tx FIFOs,
-//> the rx push/pop pipelines, the tx write gate and the LED stretch
-//> counters.  Exposes the byte stream as two Pipe[Word[8]] handshake
-//> sockets:
-//>
-//>   rx (client): popped rx-FIFO bytes toward the consumer; the
-//>   consumer's ready is end-to-end flow control (when low the rx
-//>   FIFO fills, serial NAKs bulk-OUT, the host retries: no byte
-//>   loss).
-//>
-//>   tx (server): the consumer's bytes into the tx FIFO; ready is the
-//>   registered FIFO room (+1 clock stale -- see the tx_ready
-//>   doccomment for why that is safe).
-//>
-//> The tx payload is CAPTURED into a register alongside the write
-//> strobe: the Valid payload's bits are only guaranteed during the
-//> push cycle, and the write strobe is retimed one clock (the
-//> registered gate keeps the FIFO full-compare out of every byte's
-//> write-enable cone -- a hard requirement at 48 MHz, see the TxFifo
-//> banner).  Two pushes within 1 clock cannot occur (the only writer
-//> pushes at most one byte per ~417 clks), so the capture register is
-//> never overwritten mid-write.
+//> `UsbByteStream` is the bulk endpoint's data plane: it adapts packet-level
+//> transfers to simple byte pipes by bursting whole received payloads into a
+//> FIFO only when 64 bytes of room exist (so a packet never straddles the
+//> buffer), backpressuring the host accordingly, and queueing outgoing bytes
+//> for the loader to snapshot.
 mod UsbByteStream {
-    //> 48 MHz clock.
     incoming clock : Clock
-    //> Synchronous reset, active high.
     incoming reset : Bit
-    //> Bus reset strobe (via the core): flushes the FIFOs and the
-    //> push/pop pipelines.
     incoming bus_reset : Bit
-    //> Serial accepted the OUT packet (its ACK response): the payload
-    //> streams into the rx FIFO.
     incoming ser_accept : Bit
-    //> The packet assembler's held data record (the rx push reads
-    //> its len field: the accepted packet's payload byte count).
     incoming dat : Valid[DataRec]
-    //> The packet payload RAM's registered read byte (paired with the
-    //> push strobe one clock later).
     incoming dt_rd_data : Word[8]
 
-    //> The held data record, unpacked (the @Invalid default is the
-    //> flat dt_len port's reset value 0).
     wire dt     : DataRec {
         it := match dat {
             with @Valid(d) => d
@@ -2322,21 +1419,11 @@ mod UsbByteStream {
     wire dt_len : Word[7] {
         it := dt->len
     }
-    //> The snapshot loader's pop strobe: the tx FIFO pops exactly the
-    //> arm-time min(count,64), one byte per clock (so it can never
-    //> meet empty mid-load).
     incoming tx_pop : Bit
 
-    //> Bulk-OUT byte stream toward the consumer.
     client socket rx of Pipe[Word[8]]
-    //> Bulk-IN byte stream from the consumer.
     server socket tx of Pipe[Word[8]]
 
-    // ---- FIFOs -----------------------------------------------------------
-    //> The 64-deep bulk-OUT rx FIFO.  wr_en is the REGISTERED push
-    //> strobe (rx_push_run_d -- pre-gated with !full in its own D);
-    //> rd_en is the REGISTERED pop decision (rx_pop_d, pre-gated with
-    //> !empty).
     mod rxfifo of RxFifo {
         it.clock   := clock
         it.reset   := reset || bus_reset
@@ -2344,12 +1431,6 @@ mod UsbByteStream {
         it.wr_data := dt_rd_data
         it.rd_en   := rx_pop_d
     }
-    //> The 16-deep tx FIFO.  The write gate is REGISTERED
-    //> (txfifo_wr_d) so the cnt full-compare stays out of every
-    //> byte's write-enable cone; wr_data is the REGISTERED payload
-    //> capture (tx_byte_d -- see the banner).  rd_en is the snapshot
-    //> loader's pop (the only popper, popping exactly min(count,64)
-    //> counted at arm).
     mod txfifo of TxFifo {
         it.clock   := clock
         it.reset   := reset || bus_reset
@@ -2358,44 +1439,28 @@ mod UsbByteStream {
         it.rd_en   := tx_pop
     }
 
-    // ---- tx side -----------------------------------------------------------
-    //> tx_ready is REGISTERED (+1 clock stale): the consumer's push
-    //> decision then reads only registered terms, keeping the cnt
-    //> full-compare out of its enable cone.  Stale room is safe: the
-    //> only writer pushes at most one byte per ~417 clks (single
-    //> hold slot), so no push can land inside the 1-clock staleness
-    //> window; the txfifo_wr_d gate re-checks !full at the registered
-    //> edge as belt-and-braces.
     reg tx_ready : Bit {
         initial it <= false
         it <= !txfifo.full
         tx.ready := it
     }
 
-    //> The push cycle: the consumer's @Valid payload (one clock
-    //> strobe).
     wire tx_push : Bit {
         it := match tx.data {
             with @Valid(?) => true
             with @Invalid()       => false
         }
     }
-    //> The payload byte (only read on a push cycle).
     wire tx_byte : Word[8] {
         it := match tx.data {
             with @Valid(b) => b
             with @Invalid() => 0w8
         }
     }
-    //> The REGISTERED txfifo write gate (see the banner).
     reg txfifo_wr_d : Bit {
         initial it <= false
         it <= tx_push && !txfifo.full
     }
-    //> The REGISTERED payload capture: at the push edge the byte is
-    //> captured, then held until the next push, so the write edge one
-    //> clock later stores the SAME byte the strobe carried (the Valid
-    //> payload's bits are not held past the push cycle).
     reg tx_byte_d : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -2403,17 +1468,9 @@ mod UsbByteStream {
             else         => it
         }
     }
-    //> The tx FIFO's head byte (combinational), popped by the snapshot
-    //> loader one byte per load step.
     outgoing tx_head : Word[8] {
         it := txfifo.rd_data
     }
-    //> Tx FIFO status for serial's arm decisions -- now the
-    //> REGISTERED tx_nonempty_r (see its comment): one clock stale
-    //> vs txfifo.empty, keeping the FIFO's empty-decode LUT out of
-    //> serial's enable cones (the tx count never falls except when
-    //> the snapshot loader pops, which only runs while
-    //> ser_ack_wait blocks another arm).
     reg tx_nonempty_r    : Bit {
         initial it <= false
         it <= if {
@@ -2424,43 +1481,17 @@ mod UsbByteStream {
     outgoing tx_nonempty : Bit {
         it := tx_nonempty_r
     }
-    //> Raw (combinational) tx FIFO empty: no live consumers left
-    //> (serial reads the registered tx_nonempty flag; the FIFO's
-    //> empty decode stays out of every enable cone).
-    //> Bytes currently in the tx FIFO (for serial's arm sizing).
     outgoing tx_count : Word[7] {
         it := txfifo.count
     }
-    //> Free slots in the tx FIFO (for serial's arm sizing).
     outgoing tx_room : Word[7] {
         it := 16w7 - txfifo.count
     }
 
-    // ---- rx side -----------------------------------------------------------
-    //> The registered pop-to-consumer pipeline (three stages on the
-    //> rx side: the BRAM read is registered): the pop decision, then
-    //> the (rx_valid pulse, rx_data byte) pair the consumer latches
-    //> one clock after the BRAM read port has produced the popped
-    //> byte.  In the top-level loopback the consumer is the echo
-    //> server: its ready is end-to-end flow control (when low the rx
-    //> FIFO fills, the serial endpoint NAKs bulk-OUT, the host
-    //> retries: no byte loss).  The pipelined pair takes the
-    //> empty/full decode off the single-cycle paths.
     reg rx_pop_d : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            // Pop while the rx FIFO has a byte, the tx FIFO keeps
-            // 3-stage-pipe headroom (cnt <= 12: 16 deep - 3 in flight
-            // - 1 margin, so a landing push never meets a full txfifo
-            // and a pop is never silently dropped), AND the byte-
-            // stream consumer signals room (rx.ready -- when low the
-            // rx FIFO fills, the serial endpoint NAKs bulk-OUT, the
-            // host retries: end-to-end flow control with no byte
-            // loss).  Also block a pop when the in-flight pop is
-            // consuming the last byte: the scheduled next pop would
-            // find an empty FIFO and the 7-bit cnt subtract would
-            // wrap to 127, draining stale BRAM bytes forever.
             else => !rxfifo.empty && !(rxfifo.count == 1w7 && it)
             && (txfifo.count < 13w7) && rx.ready
         }
@@ -2472,8 +1503,6 @@ mod UsbByteStream {
             else => rx_pop_d
         }
     }
-    //> The popped byte (rxfifo.rd_data holds it from one clock after
-    //> rx_pop_d).  NO reset: holds.
     reg rx_data : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -2481,8 +1510,6 @@ mod UsbByteStream {
             else => rxfifo.rd_data
         }
     }
-    //> 1-clock strobe per received byte (= the pop, +2 clocks).  The
-    //> consumer latches the byte on it.
     reg rx_valid : Bit {
         initial it <= false
         it <= if {
@@ -2490,8 +1517,6 @@ mod UsbByteStream {
             else => rx_valid_r
         }
     }
-    //> The client socket's payload: the popped byte rides @Valid for
-    //> exactly the rx_valid strobe cycle.
     wire rx_payload : Valid[Word[8]] {
         it      := if {
             when rx_valid => @Valid(rx_data)
@@ -2500,22 +1525,6 @@ mod UsbByteStream {
     }
     rx.data := rx_payload
 
-    // ---- rx push -------------------------------------------------------------
-    //> Accepted bulk-OUT payloads stream from the packet payload RAM
-    //> into the rx FIFO, one byte per clock: the payload RAM registers
-    //> mem[push_i] into dt_rd_data one clock after the index holds it,
-    //> so the 1-stage rx_push_run_d strobe pairs index and byte
-    //> exactly (byte i written at the C(2+i)->C(3+i) posedge, once,
-    //> in order).  wr_en is pre-gated with !full inside rx_push_run's
-    //> own D (the serial accept already required cnt+dt_len <= 64),
-    //> so the rxfifo write port sees two clean registers.
-    //>
-    //> Termination is a COUNTDOWN (push_rem): the stop test is a
-    //> 6-input NOR; push_i's increment feeds only its own D.
-    //> Byte-exact: push_rem==1 in cycle N means cycle N pushes the
-    //> last byte, so run drops at N's edge with the last byte
-    //> written (push_i visits one extra index in the trailing
-    //> cycle; that read is discarded -- run_d is 0 by then).
     reg rx_push_run   : Bit {
         initial it <= false
         it <= if {
@@ -2532,8 +1541,6 @@ mod UsbByteStream {
             else => rx_push_run
         }
     }
-    //> The packet payload RAM's read index: the rx push streams the
-    //> accepted payload out through the RAM's registered read port.
     outgoing reg push_i : Word[7] {
         initial it <= 0w7
         it <= if {
@@ -2552,25 +1559,13 @@ mod UsbByteStream {
             else => it
         }
     }
-    //> Does the whole packet fit the rx FIFO?  adder+compare (carry
-    //> chain), combinational -- serial registers the DECISION one
-    //> clock later (dt_acc/dt_rej), so this stays out of its response
-    //> cycle.
     wire rx_sum : Word[8] {
         it := word(0w1, rxfifo.count) + word(0w1, dt_len)
     }
-    //> True when the accepted packet's payload (dt_len) fits the rx
-    //> FIFO's free slots (combinational; serial registers the accept
-    //> decision off this).
     outgoing rx_room_ok : Bit dependson dat {
         it := rx_sum <= 64w8
     }
 
-    // ---- LEDs -----------------------------------------------------------------
-    //> USB activity indicators: the rx/tx byte-stream strobes
-    //> stretched to ~175 ms (the 1-clock strobes are far too fast to
-    //> see).  Self-contained counters -- deliberately outside every
-    //> USB engine path, NO reset (power-on zero, count down to rest).
     reg rx_led_count : Word[23] {
         initial it <= 0w23
         it <= if {
@@ -2587,53 +1582,34 @@ mod UsbByteStream {
             else => it
         }
     }
-    //> The core is receiving data (host -> device); stretched ~175 ms
-    //> past the last byte (drives led_red, active low, at the top).
-    //> EP0 control traffic is not covered (not in the byte stream).
     outgoing rxing : Bit {
         it := rx_led_count != 0w23
     }
-    //> The core is sending data (device -> host); stretched ~175 ms
-    //> past the last byte (drives led_green, active low, at the top).
     outgoing txing : Bit {
         it := tx_led_count != 0w23
     }
 }
 
+//> `UsbUart` is the composition root of the USB device, tying the PHY,
+//> packet engines, token router, arbiter, and the ep0/serial endpoints to the
+//> byte pipes; it also arbitrates the shared tx byte source (descriptor ROM
+//> vs. snapshot RAM) and re-arms data toggles on SET_CONFIGURATION per
+//> USB 2.0 §9.1.1.5.
 mod UsbUart {
-    //> 48 MHz system clock: each USB FS bit spans 4 clock cycles.
     incoming clock : Clock
-    //> Synchronous reset
     incoming reset : Bit
-    //> USB D+ D- pins (driven by the unified PHY below,
-    //> bulk-forwarded to the pads).
     client socket usb of UsbTxRx
 
-    //> Bulk-OUT byte stream toward the consumer
     client socket rx of Pipe[Word[8]]
-    //> Bulk-IN byte stream from the consumer
     server socket tx of Pipe[Word[8]]
 
-    //> The core is receiving data (host -> device); stretched ~175 ms
-    //> past the last byte (drives led_red, active low, at the top).
     outgoing rxing : Bit {
         it := bytestream.rxing
     }
-    //> The core is sending data (device -> host); stretched ~175 ms
-    //> past the last byte (drives led_green, active low, at the top).
     outgoing txing : Bit {
         it := bytestream.txing
     }
 
-    //> The unified PHY (src/phy.vir): the RX chain (packet event
-    //> stream + bus_reset) and the TX serializer
-    //> behind the pad-facing UsbTxRx socket, bulk-forwarded to this
-    //> module's boundary.  The TX side is the raw-bit interface
-    //> (the phy::TxBitStream socket, bulk-connected to txpacket);
-    //> the RX side is the phy::RxBitStream socket, bulk-connected
-    //> to rxpkt.  The packet framer (TxPacket below) sits in THIS module, next to
-    //> the arbiter that produces its start record and the producer
-    //> mux that answers its fetch.
     mod usbphy of phy::Phy {
         it.clock := clock
         it.reset := reset
@@ -2642,10 +1618,6 @@ mod UsbUart {
         txpacket.tx :=: it.tx
     }
 
-    //> The TX packet framer (the TX-side mirror of RxPacket): the
-    //> arbiter's start record + the producer mux's fetch answers in,
-    //> the raw-bit stream the PHY serializer consumes out.  Its
-    //> start is gated by the serializer's tx_ready.
     mod txpacket of TxPacket {
         it.clock    := clock
         it.reset    := reset
@@ -2653,34 +1625,17 @@ mod UsbUart {
         it.fetch.data := tx_byte
     }
 
-    //> The packet assembler (bits -> tk_*/dt_*/hs_* records).  The
-    //> payload RAM read address is the rx-push index push_i: the rx
-    //> push streams the accepted payload out through the registered
-    //> read port.
     mod rxpkt of RxPacket {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
         usbphy.rx :=: it.rx
         it.dt_rd_addr := bytestream.push_i[6..0]
-        // SOF frames decode but are ignored (the device does no SOF
-        // bookkeeping).
-        // The dt_* and hs_* flat field outputs are TB-only now (the
-        // in-design consumers take the held records).  The token flat
-        // fields are gone -- the router consumes the pulsed
-        // Valid[TokenRec] directly.  tok_rec (the held record) is
-        // likewise unused externally; the pulsed tk port carries
-        // the arrival struct for the router.
         unused it.tok_rec
 
         unused it.hs_pid
     }
 
-    // ---- EP0 + serial protocol modules ---------------------------------
-    //> EP0 (control transfers + CDC requests) and Serial (EP1 bulk
-    //> data): see their own banners.  The data record is shared
-    //> straight off the packet assembler (it holds between packets);
-    //> only the per-module data strobes are gated by the router.
     mod ep0 of endpoint::Ep0 {
         it.clock     := clock
         it.reset     := reset
@@ -2704,21 +1659,12 @@ mod UsbUart {
         it.dt_valid  := router.ser_dt_valid
         it.dat       := rxpkt.data_rec
         it.hs_ack    := router.ser_hs_ack
-        // REGISTERED (+1 clock stale) not-empty flag from the
-        // byte stream: one LUT of registers in serial's arm enables,
-        // instead of the FIFO's combinational empty decode.  NOTE
-        // THE POLARITY: the flag is active-high NOT-EMPTY; the
-        // endpoint ports are named tx_nonempty to match.
         it.tx_nonempty  := bytestream.tx_nonempty
         it.txfifo_count := bytestream.tx_count
         it.rx_room      := bytestream.rx_room_ok
         it.tx_room      := bytestream.tx_room
     }
 
-    // ---- token router ----------------------------------------------------
-    //> Turns the shared packet records into the per-endpoint strobes
-    //> (address compare, pid/endp decode, data/handshake routing).
-    //> See its banner for why every strobe here is a register.
     mod router of UsbTokenRouter {
         it.clock        := clock
         it.reset        := reset
@@ -2735,9 +1681,6 @@ mod UsbUart {
         it.ser_ack_wait := serial.ser_ack_wait
     }
 
-    // ---- response arbiter ---------------------------------------------------
-    //> Picks the owner of the single tx PHY (ep0 / serial / ep2 NAK).
-    //> See its banner.
     mod arbiter of UsbArbiter {
         it.clock      := clock
         it.reset      := reset
@@ -2752,10 +1695,6 @@ mod UsbUart {
         it.tx_done    := usbphy.tx.done
     }
 
-    // ---- snapshot loader ------------------------------------------------------
-    //> Drains the tx FIFO into the snapshot RAM on a fresh bulk-IN
-    //> start (min(count,64) bytes, one per clock); owns the snapshot
-    //> RAM.  See its banner.
     mod loader of UsbSnapshotLoader {
         it.clock     := clock
         it.reset     := reset
@@ -2767,10 +1706,6 @@ mod UsbUart {
         it.rd_addr   := byte_rd_addr
     }
 
-    // ---- byte-stream engine ------------------------------------------------------
-    //> The rx/tx FIFOs + the rx push/pop pipelines + the LED
-    //> counters.  Its byte-stream pipes are the ones exposed at this
-    //> module's boundary (forwarded unchanged).
     mod bytestream of UsbByteStream {
         it.clock      := clock
         it.reset      := reset
@@ -2779,21 +1714,16 @@ mod UsbUart {
         it.dat        := rxpkt.data_rec
         it.dt_rd_data := rxpkt.dt_rd_data
         it.tx_pop     := loader.load_run
-        // The rx/tx pipes: bulk-forwarded to this module's boundary.
         rx :=: it.rx
         tx :=: it.tx
     }
 
-    //> Serial accepted an OUT packet (its ACK response): the rx push
-    //> streams the accepted payload into the rx FIFO.
     wire ser_accept : Bit {
         it := serial.resp_req && (serial.resp_pid == #Ack)
     }
 
     //> SET_CONFIGURATION completed -> reset the bulk data toggles
-    //> (USB 2.0 §9.1.1.5): edge detect on ep0.configured.  The
-    //> delayed copy is reset by reset ONLY (survives bus resets until
-    //> reconfigured).
+    //> (USB 2.0 §9.1.1.5).
     reg configured_d : Bit {
         initial it <= false
         it <= if {
@@ -2805,18 +1735,10 @@ mod UsbUart {
         it := ep0.configured ^^ configured_d
     }
 
-    // ---- byte fetch pipeline ---------------------------------------------
-    //> Per byte of the in-flight packet: fetch.addr (comb from the
-    //> framer's raw-bit index) -> byte_rd_addr (reg) -> snap_rd / the
-    //> descriptor ROM's rd output (the BRAM sync-read output
-    //> registers live inside the ext bodies).  The producer mux below feeds the
-    //> framer from registered sources only; the framer's fetch
-    //> pipeline (TxPacket's tx_byte_r) is a further stage.
     reg byte_rd_addr : Word[7] {
         initial it <= 0w7
         it <= txpacket.fetch.addr
     }
-    //> EP0 ROM page start by descriptor select.
     wire rom_page : Word[8] {
         it := match ep0.resp_sel {
             with 0w3 => 0w8
@@ -2827,8 +1749,6 @@ mod UsbUart {
             else => 0w8
         }
     }
-    //> The latched EP0 response base: page start + transfer offset,
-    //> latched at arm.  Reset by reset ONLY, not usbphy.bus_reset.
     reg rom_base_r : Word[8] {
         initial it <= 0w8
         it <= if {
@@ -2837,8 +1757,6 @@ mod UsbUart {
             else => it
         }
     }
-    //> The ROM read address, one stage behind the base (free-running
-    //> adder; only the latched-at-arm base matters).
     reg rom_addr_r : Word[8] {
         initial it <= 0w8
         it <= rom_base_r + word(0w1, byte_rd_addr)
@@ -2847,9 +1765,6 @@ mod UsbUart {
         it.clock := clock
         it.ra := rom_addr_r
     }
-    //> tx PHY producer mux (registered sources only): serial data
-    //> comes from the snapshot RAM; GET_STATUS (sel 6) reads as zero
-    //> bytes; everything else reads the descriptor ROM.
     wire tx_byte : Word[8] {
         it := if {
             when arbiter.tx_owner == 2w2 => loader.snap_rd
@@ -2859,31 +1774,22 @@ mod UsbUart {
     }
 }
 
+//> `UsbController` is the public top-level wrapper that gates the core in
+//> reset until power-on-reset finishes, shielding the fragile USB state
+//> machines from undriven inputs during bring-up while presenting a stable
+//> pad and byte-pipe interface to the rest of the design.
 pub mod UsbController {
-    //> 48 MHz board clock.
     incoming clock : Clock
-    //> From PowerOnReset
-    //> high once the ~175 ms power-on count is done.
     incoming por_done : Bit
 
-    //> USB D+ and D- pins
     client socket usb of UsbTxRx
 
-    //> Byte-stream interface to the byte-stream consumer
-    //> Bulk-OUT byte stream toward the consumer
     client socket rx of Pipe[Word[8]]
-    //> Byte-stream interface to the byte-stream producer
-    //> Bulk-IN byte stream from the consumer
     server socket tx of Pipe[Word[8]]
 
-    //> The core is receiving data (host -> device); stretched ~175 ms
-    //> past the last byte (drives led_red, active low, at the top).
     outgoing rxing : Bit
-    //> The core is sending data (device -> host); stretched ~175 ms
-    //> past the last byte (drives led_green, active low).
     outgoing txing : Bit
 
-    //> the core reset persists until a cycle after the power-on reset is complete
     reg core_reset : Bit {
         initial it <= true
         it <= !por_done
@@ -2892,9 +1798,7 @@ pub mod UsbController {
     mod core of UsbUart {
         it.clock := clock
         it.reset := core_reset
-        // The pad-facing UsbTxRx socket: bulk-forwarded from UsbUart.
         usb :=: it.usb
-        // The rx/tx pipes: bulk-forwarded from the core.
         rx :=: it.rx
         tx :=: it.tx
 
