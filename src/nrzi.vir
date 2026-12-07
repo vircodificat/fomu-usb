@@ -22,7 +22,7 @@
 //> (USB 2.0 §7.1.8: NRZI -- a 1 is no level change, a 0 is a
 //> transition)
 //>
-//> The parent (usb::RxPhy) owns the pad synchronizers and the clock
+//> The parent (phy::RxPhy) owns the pad synchronizers and the clock
 //> recovery that generates the `sample` strobe; this mod is pure
 //> decode.
 pub mod NrziDecoder {
@@ -89,7 +89,7 @@ pub mod NrziDecoder {
 //> encoder applies the same transform in the transmit direction
 //> (USB 2.0 §7.1.8: a 1 is no level change, a 0 is a transition).
 //>
-//> The parent (usb::TxPhy) owns the bit-time FSM, the stuffing and
+//> The parent (phy::TxPhy) owns the bit-time FSM, the stuffing and
 //> the EOP sequencing: at each bit-time decision edge it presents
 //> the raw bit to encode on `encode_bit` (the stuffed 0 is muxed in
 //> by the parent, so from this mod's point of view stuffing does

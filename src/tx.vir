@@ -2,10 +2,11 @@ import crc
 import ice40
 import phy
 import usb
-// The USB transmit path, split out of src/usb.vir: TxPacket (the single
-// serialization engine), UsbArbiter (who owns the packetizer, and thus
-// who an incoming ACK belongs to) and UsbSnapshotLoader (freezes the
-// serial endpoint's response for retransmit-safe transmission).
+// The USB transmit path: TxPacket (the single serialization engine),
+// UsbArbiter (who owns the packetizer) and UsbSnapshotLoader (freezes
+// the serial endpoint's response for retransmit-safe transmission).
+// Who an incoming ACK belongs to is decided on the receive side, by
+// usb::UsbDataArbiter.
 
 //> `TxPacket` is the single serialization engine for all outbound
 //> traffic: it emits the PID (with its complement), streams payload

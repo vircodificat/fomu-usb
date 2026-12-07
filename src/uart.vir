@@ -10,7 +10,7 @@
 //> within a frame.
 //>
 //> Frame: idle high, start low, 8 data bits LSB first, stop high.
-//> Both modules share the UartFsmState enum below (Idle/Start/Data/Stop).
+//> Both mods share the UartFsmState enum below (Idle/Start/Data/Stop).
 //>
 //> Receiver resynchronization: the falling start-bit edge is detected
 //> on the first clock edge where the line reads low; the line is then
@@ -54,9 +54,9 @@
 //> FSM states shared by UartSender and UartReceiver.
 enum type UartFsmState {
     Idle  = 0b00w2
-    Start = 0b01
-    Data  = 0b10
-    Stop  = 0b11
+    Start = 0b01w2
+    Data  = 0b10w2
+    Stop  = 0b11w2
 }
 
 pub mod UartSender {

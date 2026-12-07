@@ -21,7 +21,7 @@
 //> (violation, latched into the parent's sticky `error`).
 //>
 //> Everything is edge-synchronous and registered: the parent
-//> (usb::RxPhy) owns clock recovery and hands over one @Valid payload
+//> (phy::RxPhy) owns clock recovery and hands over one @Valid payload
 //> per sampled bit -- the Valid tag IS the sample point -- so this
 //> mod never sees a sample phase, a pre-edge value, or the packet
 //> FSM's state.  `clear` marks the packet boundary (pulse at SOP):
@@ -156,11 +156,7 @@ pub mod BitDestuffer {
 //> Stuffing counts every raw bit from the packet's first consume
 //> on, so the sync pattern's trailing 1 starts the first run --
 //> matching the receive side (BitDestuffer counts the decoded sync
-//> bits the same way).  The run cannot reach the arming threshold
-//> inside the PID anyway: the PID byte's complement nibble always
-//> contains a 0 (no PID type nibble is 0000), so the run state
-//> entering the payload is the same as under the old first-PID-bit
-//> restart.
+//> bits the same way); see DECISIONS.md#d05.
 //>
 //> (USB 2.0 §7.1.9: stuffing is enabled beginning with the SYNC
 //> pattern -- the data 1 that ends SYNC counts as the first one in

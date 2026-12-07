@@ -6,7 +6,7 @@
 //> RxPacketCore.  Known-answer vectors live in tb/tb_crc.v, cross-checked
 //> against valentyusb.  In this design Crc5 is receive-side only (the
 //> device never transmits tokens); Crc16 also generates the TX data
-//> CRC in usb::TxPacket.
+//> CRC in tx::TxPacket.
 //>
 //> CRC5, poly x^5+x^2+1, seed 0x1F -- the token CRC over
 //> addr[6:0] + endp[3:0].  Used receive-side only: RxPacketCore advances
@@ -53,12 +53,12 @@ pub mod Crc16 {
     incoming adv : Bit
     //> Serial input bit, wire order (LSB first).
     incoming din : Bit
-    //> Current LFSR state.  As a generator (usb::TxPacket): the transmitted
+    //> Current LFSR state.  As a generator (tx::TxPacket): the transmitted
     //> wire stream is ~crc shifted out MSB-first, i.e. crc_wire[i] =
-    //> ~crc[15-i] with i = 0 the first bit on the wire (the ext
-    //> header's "complement + bit-reverse, low byte first"
-    //> convention; usb::TxPacket realizes it by loading crc_shift with
-    //> crc ^ 0xFFFF and shifting MSB-first).  As a checker
+    //> ~crc[15-i] with i = 0 the first bit on the wire ("complement +
+    //> bit-reverse, low byte first", USB 2.0 §8.3.5; tx::TxPacket
+    //> realizes it by loading crc_shift with crc ^ 0xFFFF and shifting
+    //> MSB-first).  As a checker
     //> (RxPacketCore): after a good payload incl. its received CRC bits
     //> the state is the residual 16'h800D.
     //> The 16-bit shift register.  Next state = {crc[14:0], inv} with

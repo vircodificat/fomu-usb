@@ -1,8 +1,9 @@
 import usb
-// USB storage and the bulk endpoint's data plane, split out of
-// src/usb.vir: the two byte FIFOs (TxFifo / RxFifo), the snapshot RAM
-// the loader freezes responses into, the descriptor ROM and
-// UsbByteStream (packet-level <-> byte-pipe adaptation).
+// USB storage and the bulk endpoint's data plane: the two byte FIFOs
+// (TxFifo / RxFifo), the descriptor ROM and UsbByteStream
+// (packet-level <-> byte-pipe adaptation).  The other two RAMs live
+// with their owners: rx::RxRam (received payload) and tx::SnapRam
+// (the snapshot the loader freezes bulk-IN responses into).
 
 //> `TxFifo` decouples byte producers from the bit-serial USB transmitter,
 //> absorbing bursts so transmit pacing is never limited by the producer;

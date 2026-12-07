@@ -28,9 +28,8 @@ import uart
 //> - Bytes are only pushed into the USB core's tx FIFO when it has
 //>   room (`usb_tx.ready`).
 mod EchoFifo {
-    //> A 16x8 circular FIFO over the `memory` construct (the storage
-    //> is a plain Virdant `memory`; the echo server stays the same
-    //> mod that instantiates it).  Interface contract:
+    //> A 16x8 circular FIFO over the `memory` construct.  Interface
+    //> contract:
     //>
     //> - `push_valid` pushes `push_data` onto the tail on that clk
     //>   edge.  There is no push-side backpressure; the `room` throttle
@@ -47,7 +46,7 @@ mod EchoFifo {
     //>   a simultaneous push and pop is a no-op).  `room` is high while
     //>   count < 12; the 4 slots still free at that threshold absorb
     //>   the bytes in flight in the USB core's pop pipeline (rx_pop_d
-    //>   -> rx_valid_r -> rx_valid (outgoing reg) in src/usb.vir) after the
+    //>   -> rx_valid_r -> rx_valid in mem::UsbByteStream) after the
     //>   throttle takes effect.
     incoming clock        : Clock
     incoming push_data    : Word[8]
@@ -91,9 +90,8 @@ mod EchoFifo {
     }
 
     //> 16 slots of 8 bits.  One write site, guarded by push_valid.
-    //> The memory has no reset (the ext body's reg array didn't
-    //> either): the server never pops an empty queue, so unwritten
-    //> slots are never read.  A read of the address written in the
+    //> The memory has no reset: the server never pops an empty queue,
+    //> so unwritten slots are never read.  A read of the address written in the
     //> same cycle sees the old value (read-before-write).
     memory mem[16] : Word[8] {
         if {

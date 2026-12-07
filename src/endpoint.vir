@@ -1,14 +1,14 @@
 import usb
 
-//> The USB endpoint protocol mods, split out of src/usb.vir: Ep0 (the
-//> EP0 control endpoint: SETUP -> parse/setup/arm -> data stage ->
-//> status handshake, plus the CDC requests) and Serial (the EP1 bulk
-//> endpoint: data toggles + ACK/NAK/arm decisions).  Both claim their
-//> own tokens off the broadcast usb::RxPacketInfo lane and answer
-//> with 1-clock tx response requests for usb::UsbArbiter; the packet
-//> records they consume (usb::DataRec) still live in src/usb.vir.
-//> The EP2 notif endpoint has no protocol mod of its own: it always
-//> NAKs, handled directly by usb::UsbArbiter.  Each protocol mod is
+//> The USB endpoint protocol mods: Ep0 (the EP0 control endpoint:
+//> SETUP -> parse/setup/arm -> data stage -> status handshake, plus
+//> the CDC requests) and Serial (the EP1 bulk endpoint: data toggles
+//> + ACK/NAK/arm decisions).  Both claim their own tokens off the
+//> broadcast usb::RxPacketInfo lane and answer with 1-clock tx
+//> response requests for tx::UsbArbiter.  The EP2 notification
+//> endpoint has no protocol mod of its own: it always NAKs; its token
+//> claims are in usb::UsbDataArbiter and its NAK response in
+//> tx::UsbArbiter.  Each protocol mod is
 //> factored into functional helpers: Ep0 into Ep0ReqDecode (request
 //> latch + decode) and Ep0SendEngine (data-stage datapath); Serial
 //> into SerialOutData (accept/reject) and SerialInData
@@ -29,7 +29,7 @@ import usb
 //> DATA1; the status-stage data packet is a zero-length DATA1 packet:
 //> the device sends it in response to an IN token (control write /
 //> no data stage) and ACKs the host's DATA1 ZLP after an OUT token
-//> (control read).  Descriptor bytes are pulled by usb::TxPacket from
+//> (control read).  Descriptor bytes are pulled by tx::TxPacket from
 //> the core ROM via (resp_sel, resp_base + fetch.addr).
 enum type Ep0State {
     Idle    = 0w4
@@ -47,12 +47,12 @@ enum type Ep0State {
 //> EP0: the control endpoint.  Runs one control transfer at a time:
 //> SETUP (tk_setup_r + the 8-byte request packet) -> parse / setup /
 //> arm pipeline -> data stage (descriptor bytes served by
-//> usb::DescRom through resp_sel / resp_base) -> status handshake.
+//> mem::DescRom through resp_sel / resp_base) -> status handshake.
 //> Supported requests: GET_DESCRIPTOR (device / config / string
 //> 0-2), GET_STATUS(device), SET_ADDRESS, SET_CONFIGURATION(0/1),
 //> SET_CONTROL_LINE_STATE; anything else is STALLed until the next
 //> SETUP.  Claims its own tokens off the broadcast decoded-packet lane
-//> (matched against the shared registered decode in usb::RxPacketCore),
+//> (matched against the shared registered decode in rx::RxPacketCore),
 //> states its DATA appetite via ep0_dt_want, and answers
 //> with 1-clock tx response requests (resp_req + held params) for the
 //> core's response arbiter, plus the device status (dev_addr,
@@ -70,7 +70,7 @@ pub mod Ep0 {
     incoming clock : Clock
     //> Synchronous reset, active high (core reset from UsbController).
     incoming reset : Bit
-    //> Bus reset strobe (via the core, from usb::RxPhy): flushes any
+    //> Bus reset strobe (via the core, from phy::RxPhy): flushes any
     //> transfer in progress.
     incoming bus_reset : Bit
     //> The broadcast decoded-packet lane (usb::RxPacketInfo): EP0 claims
@@ -80,7 +80,7 @@ pub mod Ep0 {
     //> Central grant: the DATA-accept arbitration (usb::UsbDataArbiter)
     //> gave this data packet to EP0 (1-clock pulse).
     incoming dt_valid : Bit
-    //> Payload head window, packet bytes 0..7 (usb::RxPacketCore's flopped
+    //> Payload head window, packet bytes 0..7 (rx::RxPacketCore's flopped
     //> head shadow -- EP0 only ever reads the 8-byte request header:
     //> the SETUP packet, or the status-stage ZLP which has no payload;
     //> never the payload RAM bytes 8..63).
@@ -90,10 +90,8 @@ pub mod Ep0 {
     incoming hs_ack : Bit
 
     //> The token decode's registered facts, decoded ONCE in
-    //> usb::RxPacketCore beside the lane registers (stage 1 of the old
-    //> router's pipeline: the address/CRC match gets its own cycle; the
-    //> 48 MHz enable cones downstream must not carry the union decode +
-    //> address compare).
+    //> rx::RxPacketCore beside the lane registers (the address/CRC
+    //> match gets its own cycle -- see DECISIONS.md#d01).
     incoming tok_match_r : Bit
     incoming tok_pid_r : usb::Pid
     incoming tok_endp_r : Word[4]
@@ -145,8 +143,7 @@ pub mod Ep0 {
     //> The last token addressed to EP0 was an OUT: while EP0 is stalled,
     //> EP0 (not the serial endpoint) should accept the data packet that
     //> follows -- the arbiter decides contention, EP0 owns this fact.
-    //> Reads the REGISTERED token facts (tok_match_r = the old router's
-    //> tok_v_r), keeping this cone shallow.
+    //> Reads the REGISTERED token facts, keeping this cone shallow.
     reg last_out_ep0 : Bit {
         initial it <= false
         it <= if {
@@ -336,8 +333,7 @@ pub mod Ep0 {
 //> ep0_req_decode -- EP0's SETUP latch + request-decode pipeline.
 //> Owns everything between the data accept and the arm
 //> decision: the registered data-stage accepts (req_acc_r / sto_acc_r,
-//> +1 clock after the router strobes -- every field they read holds
-//> between packets, so the delayed reaction is bit-identical), the
+//> +1 clock after the accept grant -- see DECISIONS.md#d04), the
 //> latched request bytes (rq*), the EP_PARSE one-hot request flags,
 //> the per-transfer side-effect pendings (addr_pending / cfg_pending
 //> / pend_addr / pend_cfg) and the EP_SETUP compute registers
@@ -363,7 +359,7 @@ mod Ep0ReqDecode {
     //> The accepted data record (decoded from the broadcast lane by
     //> endpoint::Ep0).
     incoming dat : usb::DataRec
-    //> Payload head window, packet bytes 0..7 (usb::RxPacketCore's flopped
+    //> Payload head window, packet bytes 0..7 (rx::RxPacketCore's flopped
     //> head shadow -- only the 8-byte SETUP request header is read).
     incoming dt_head : Word[64]
 
@@ -419,11 +415,9 @@ mod Ep0ReqDecode {
 
     // ---- registered data-stage accepts --------------------------------
     //> Registered data-stage accepts (independent shallow cones, one
-    //> register each): the FSM reacts to the router strobes one clock
-    //> after arrival -- every field it reads (dt_head / dt_pid /
-    //> dt_len / dt_crc_ok) holds between packets, so the delayed
-    //> reaction is bit-identical, and the +1 clock is free against the
-    //> ~30-50 clock turnaround budget.
+    //> register each): the FSM reacts to the accept grant one clock
+    //> after arrival.  Every field it reads (dt_head / dt_pid / dt_len /
+    //> dt_crc_ok) holds between packets (see DECISIONS.md#d04).
     //>
     //> SETUP request packet accepted (DATA0, 8 bytes, good CRC).
     outgoing reg req_acc_r : Bit {
@@ -750,7 +744,7 @@ mod Ep0SendEngine {
     }
 
     //> Current send offset into the descriptor (base + fetch.addr is
-    //> the ROM byte usb::TxPacket pulls).
+    //> the ROM byte tx::TxPacket pulls).
     outgoing reg base : Word[10] {
         initial it <= 0w10
         it <= if {
@@ -801,9 +795,10 @@ mod Ep0SendEngine {
 }
 
 //> usb_serial -- EP1 bulk endpoint protocol.  Data toggles + ACK/NAK/
-//> arm decisions only -- data movement lives in the core top (FIFOs,
-//> snapshot RAM, tx PHY mux).  IN packets are snapshotted from the
-//> tx FIFO into the snapshot RAM at arm time (via resp_fresh), so an
+//> arm decisions only -- data movement lives elsewhere (the FIFOs in
+//> mem::UsbByteStream, the snapshot RAM in tx::UsbSnapshotLoader,
+//> the tx byte mux in usb::UsbUart).  IN packets are snapshotted from
+//> the tx FIFO into the snapshot RAM at arm time (via resp_fresh), so an
 //> unacknowledged packet is retransmitted byte-identically (same
 //> data pid) until the host ACKs.  Data toggles reset on bus reset
 //> and SET_CONFIGURATION (USB 2.0 §9.1.1.5).
@@ -851,7 +846,8 @@ pub mod Serial {
     //> arm could fire (the count only falls when the snapshot loader
     //> pops, which runs only while ser_ack_wait blocks a new arm).
     incoming tx_nonempty : Bit
-    //> Tx FIFO fill (for arm sizing: min(count, 64) bytes).
+    //> Tx FIFO fill (arm sizing: a fresh packet takes all of it; see
+    //> SerialInData).
     incoming txfifo_count : Word[7]
     //> 1: the whole OUT packet fits the rx FIFO (core-side add+compare;
     //> consumed one clock after arrival by endpoint::SerialOutData's
@@ -939,7 +935,7 @@ pub mod Serial {
     }
 
     // ---- response registers -----------------------------------------------
-    //> 1-clock pulse: launch this module's response (the core's arbiter
+    //> 1-clock pulse: launch this mod's response (the core's arbiter
     //> latches resp_pid/resp_len/resp_fresh on it).
     //> resp_req is default low, pulsed by each arm/accept/reject; the
     //> params are held per-branch (the core's arbiter latches them on
@@ -974,7 +970,7 @@ pub mod Serial {
     }
     //> Response byte count.
     //> Held response length: the pending packet's pkt_len on a
-    //> retransmit, min(count,64) on a fresh arm, 0 for ACK/NAK.
+    //> retransmit, the tx FIFO count on a fresh arm, 0 for ACK/NAK.
     outgoing reg resp_len : Word[7] {
         initial it <= 0w7
         it <= if {
@@ -1024,7 +1020,7 @@ pub mod Serial {
     unused tx_room
     // Unused input: tx_room (arm sizing reads txfifo_count directly).
     // The data record's len field is likewise unread here: the rx
-    // push (usb::UsbByteStream) counts the packet's bytes itself, and
+    // push (mem::UsbByteStream) counts the packet's bytes itself, and
     // the whole packet is accepted or rejected on rx_room alone
     // (the unpacked record lives in endpoint::SerialOutData).
 
@@ -1108,7 +1104,7 @@ mod SerialOutData {
 //> serial_in_data -- the EP1 bulk-IN data stage.  Arms and tracks
 //> the in-flight packet: arm_new arms a fresh packet off the tx FIFO
 //> (an IN token, nothing unacknowledged, something to send) and
-//> load_len sizes it (min(count, 64)); ser_ack_wait marks the
+//> load_len sizes it (the tx FIFO count); ser_ack_wait marks the
 //> unacknowledged snapshot (retransmit on retry, same pid; forgotten
 //> at the ACK); pkt_len holds the snapshot's byte count; tog_tx is
 //> the tx data toggle, advanced by the ACK.  The response registers
@@ -1130,7 +1126,8 @@ mod SerialInData {
     //> (+1 clock stale -- see UsbByteStream's tx_nonempty_r): the
     //> arm enable becomes one LUT of registers.
     incoming tx_nonempty : Bit
-    //> Tx FIFO fill (for arm sizing: min(count, 64) bytes).
+    //> Tx FIFO fill (arm sizing: a fresh packet takes all of it; see
+    //> load_len).
     incoming txfifo_count : Word[7]
 
     // ---- arm/retransmit bookkeeping ---------------------------------------
@@ -1140,14 +1137,11 @@ mod SerialInData {
     wire arm_new_i : Bit {
         it := tk_in && !ser_ack_wait && tx_nonempty
     }
-    //> The fresh-arm payload length.
-    //> The min(count, 64) clamp is GONE: TxFifo is 16 deep (the
-    //> `memory mem[16]` in usb::TxFifo), so txfifo_count <= 16 < 64
-    //> always and the > 64 test was dead logic (a four-level serial
-    //> chain in load_len's data path and, via pkt_len, in the response
-    //> registers' enables).  INVARIANT: if the tx FIFO ever grows past
-    //> 64, the clamp must return as a REGISTERED flag (min(count,64)
-    //> decided at push time), never as a live compare here.
+    //> The fresh-arm payload length: the whole tx FIFO.  mem::TxFifo is
+    //> 16 deep, so txfifo_count <= 16 never exceeds the 64-byte bulk
+    //> max packet size.  INVARIANT: if the tx FIFO ever grows past 64,
+    //> a min(count, 64) clamp must be added as a REGISTERED flag, never
+    //> as a live compare here (see DECISIONS.md#d03).
     wire load_len_i : Word[7] {
         it := txfifo_count
     }

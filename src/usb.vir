@@ -120,7 +120,7 @@ pub enum type TxOwner {
 //> `UsbDataArbiter` resolves the one shared-resource decision left in the
 //> receive path: who ACCEPTS an incoming DATA packet.  Endpoints claim
 //> their own tokens off the broadcast lane and state their appetite via
-//> ep0_dt_want / ser_dt_want; this module only arbitrates contention
+//> ep0_dt_want / ser_dt_want; this mod only arbitrates contention
 //> (EP0 wins), so adding an endpoint needs no edit here unless it
 //> contends for the shared DATA accept.  The EP2 stub's token claims are
 //> also fanned out here to the tx arbiter's NAK engine.
@@ -133,7 +133,7 @@ mod UsbDataArbiter {
     incoming ser_dt_want : Bit
     incoming ep0_wait_ack : Bit
     incoming ser_ack_wait : Bit
-    //> The shared token decode's registered facts (see usb::RxPacketCore).
+    //> The shared token decode's registered facts (see rx::RxPacketCore).
     incoming tok_match_r : Bit
     incoming tok_pid_r : Pid
     incoming tok_endp_r : Word[4]
@@ -153,7 +153,7 @@ mod UsbDataArbiter {
     // ---- registered decode stage -------------------------------------------
     //> The union decode (variant tag) gets its own cycle; the grants below
     //> must not carry it.  The token facts arrive pre-decoded and
-    //> registered from usb::RxPacketCore.
+    //> registered from rx::RxPacketCore.
     reg dat_edge_r : Bit {
         initial it <= false
         it <= dat_valid && !dat_valid_r
@@ -179,11 +179,9 @@ mod UsbDataArbiter {
     }
 
     // ---- ACK routing ---------------------------------------------------------
-    //> EP0's wait wins over the serial endpoint's (the old router's rule,
-    //> kept bit-identical).  ACK routing lives on the RX side WITH the
-    //> endpoints, NOT as a tx-side ownership signal into them: a tx→rx
-    //> crossing net in the endpoints' enable cones cost ~1.5 MHz of
-    //> placement margin across every seed (PnR A/B, 2026-12-06).
+    //> EP0's wait wins over the serial endpoint's.  ACK routing lives on
+    //> the RX side with the endpoints, not as a tx-side ownership
+    //> signal into them (timing: see DECISIONS.md#d02).
     wire hs_is_ack : Bit {
         it := match pkt {
             with @Valid(@Handshake(h)) => h->pid == #Ack

@@ -2,15 +2,15 @@ import crc
 import ice40
 import phy
 import usb
-//> The USB receive path, split out of src/usb.vir: RxPacketCore (the
+//> The USB receive path: RxPacketCore (the
 //> decoder FSM; the server of the phy::RxBitStream socket and the
 //> publisher of the one-packet-lifetime usb::RxPacketInfo lane),
 //> RxClassifier (capture enables + the bad accumulator) and RxRam
 //> (the received-payload buffer).
 enum type RxPktState {
     Idle = 0b00w2
-    Sync = 0b01
-    Body = 0b10
+    Sync = 0b01w2
+    Body = 0b10w2
 }
 
 //> `RxRam` is the received-payload buffer whose independent write and read
@@ -55,8 +55,7 @@ pub mod RxPacketCore {
     incoming dt_rd_addr : Word[6]
     //> The device address (owned by endpoint::Ep0): the token match is
     //> decoded ONCE here, next to the lane registers, and re-driven as
-    //> registered facts -- triplicating the decode in every claiming
-    //> endpoint cost placement margin on every seed (PnR A/B).
+    //> registered facts (timing: see DECISIONS.md#d01).
     incoming dev_addr : Word[7]
 
     server socket rx of phy::RxBitStream
@@ -279,7 +278,7 @@ pub mod RxPacketCore {
 
     // ---- classification --------------------------------------------------
     //> What invalidates a packet and what is worth capturing lives in one
-    //> named module (RxClassifier); the framing FSM stays whole.
+    //> named mod (RxClassifier); the framing FSM stays whole.
     mod classifier of RxClassifier {
         it.clock     := clock
         it.reset     := reset
@@ -353,11 +352,10 @@ pub mod RxPacketCore {
     }
 
     // ---- registered token decode (shared by every claiming endpoint) -------
-    //> The old router's decode pipeline, one copy of it, living beside the
-    //> lane it decodes: stage 1 registers the lane decode (the address/CRC
-    //> match gets its own cycle -- the 48 MHz enable cones downstream must
-    //> not carry the union decode + address compare), and the edge
-    //> register keeps the downstream claims 1-clock pulses, one per token.
+    //> One copy of the token decode, living beside the lane it decodes:
+    //> it registers the lane decode (the address/CRC match gets its own
+    //> cycle -- see DECISIONS.md#d01), and the edge register keeps the
+    //> downstream claims 1-clock pulses, one per token.
     wire tok_valid : Bit {
         it := match pkt {
             with @Valid(@Token(?)) => true

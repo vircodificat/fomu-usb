@@ -68,7 +68,7 @@ pub union type RxEvent {
 }
 
 //> The RX packet/bit seam: the PHY receiver (RxPhy, the client)
-//> hands the packet assembler (usb::RxPacketCore, the server) the
+//> hands the packet assembler (rx::RxPacketCore, the server) the
 //> decoded packet event stream plus the sticky per-packet error.
 //> Both channels flow PHY -> assembler; there is no backpressure
 //> (the wire does not wait).
@@ -81,7 +81,7 @@ pub socket RxBitStream {
     outgoing error : Bit
 }
 
-//> The TX packet/bit seam: the packet framer (usb::TxPacket, the
+//> The TX packet/bit seam: the packet framer (tx::TxPacket, the
 //> client) feeds the serializer (TxPhy, the server) a raw-bit
 //> stream under a start/consume handshake.  The serializer is
 //> packet-blind: this socket is its whole view of the packet.
@@ -132,7 +132,7 @@ mod RxPhy {
     //> Raw D- pad sample. Asynchronous.
     incoming dn : Bit async
 
-    //> The packet/bit seam (see RxBitStream) toward usb::RxPacketCore:
+    //> The packet/bit seam (see RxBitStream) toward rx::RxPacketCore:
     //> one @Valid payload per cycle-event -- #Bit for each unstuffed
     //> data bit (the destuffer's `out`; the @Valid tag doubles as the
     //> "bit is good this cycle" strobe), #Sop at the J->K edge from
@@ -176,7 +176,7 @@ mod RxPhy {
 
     //> 1-clock pulse: J->K seen from idle (start of packet).
     //> Internal: gates the destuffer's `clear` and the event
-    //> stream's #Sop (no longer a port -- see `event`).
+    //> stream's #Sop (see `event`, DECISIONS.md#d06).
     reg sop : Bit {
         initial it <= false
         it <= if {
@@ -188,7 +188,7 @@ mod RxPhy {
     //> 1-clock pulse: SE0 held ~1.75 bit times (end of packet).
     //> (USB 2.0 §7.1.13.2.1: EOP SE0 width ~2 TPERIOD; §7.1.7.4.1: SE0
     //> then J for 1 bit time)  Internal: the event stream's #Eop
-    //> (no longer a port -- see `event`).
+    //> (see `event`).
     reg eop : Bit {
         initial it <= false
         it <= if {
@@ -347,7 +347,7 @@ mod TxPhy {
     //> Synchronous reset (core reset from UsbController).
     incoming reset : Bit
 
-    //> The packet/bit seam (see TxBitStream) from usb::TxPacket.
+    //> The packet/bit seam (see TxBitStream) from tx::TxPacket.
     //> `ready` is high while the FSM is Idle.  `consume` pulses at
     //> the guard->data edge (the packet's first raw bit, the sync
     //> pattern's leading 0) and at the final clock of every
