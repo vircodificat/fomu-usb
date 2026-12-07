@@ -68,7 +68,7 @@ pub union type RxEvent {
 }
 
 //> The RX packet/bit seam: the PHY receiver (RxPhy, the client)
-//> hands the packet assembler (usb::RxPacket, the server) the
+//> hands the packet assembler (usb::RxPacketCore, the server) the
 //> decoded packet event stream plus the sticky per-packet error.
 //> Both channels flow PHY -> assembler; there is no backpressure
 //> (the wire does not wait).
@@ -132,7 +132,7 @@ mod RxPhy {
     //> Raw D- pad sample. Asynchronous.
     incoming dn : Bit async
 
-    //> The packet/bit seam (see RxBitStream) toward usb::RxPacket:
+    //> The packet/bit seam (see RxBitStream) toward usb::RxPacketCore:
     //> one @Valid payload per cycle-event -- #Bit for each unstuffed
     //> data bit (the destuffer's `out`; the @Valid tag doubles as the
     //> "bit is good this cycle" strobe), #Sop at the J->K edge from

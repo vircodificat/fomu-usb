@@ -1,0 +1,577 @@
+import crc
+import ice40
+import phy
+import usb
+//> The USB receive path, split out of src/usb.vir: RxPacketCore (the
+//> decoder FSM; the server of the phy::RxBitStream socket and the
+//> publisher of the one-packet-lifetime usb::RxPacketInfo lane),
+//> RxClassifier (capture enables + the bad accumulator) and RxRam
+//> (the received-payload buffer).
+enum type RxPktState {
+    Idle = 0b00w2
+    Sync = 0b01
+    Body = 0b10
+}
+
+//> `RxRam` is the received-payload buffer whose independent write and read
+//> ports let the decoder stream bytes in during a packet while the consumer
+//> reads the previous packet out, so reception and consumption never block.
+mod RxRam {
+    incoming clock : Clock
+    incoming we : Bit
+    incoming wa : Word[6]
+    incoming wd : Word[8]
+    incoming ra : Word[6]
+    outgoing rd : Word[8]
+
+    mod ram of ice40::SbRam40_4k {
+        it.RCLK  := clock
+        it.WCLK  := clock
+        it.RCLKE := true
+        it.WCLKE := true
+        it.RE    := true
+        it.WE    := we
+        it.WADDR := zext(wa)
+        it.RADDR := zext(ra)
+        it.WDATA := word(0w8, wd)
+        it.MASK  := 0xFF00
+        rd       := it.RDATA[8..0]
+    }
+}
+
+
+//> `RxPacketCore` is the synchronous FSM that owns the phy::RxBitStream
+//> socket (the decoder is the server of the packet/bit seam, mirroring
+//> TxPacket on the TX side): it matches the PHY's packet events into the
+//> framing FSM, classifies each packet by PID family through RxClassifier,
+//> checks PID complement and CRC5/CRC16, streams data payload straight into
+//> RxRam, and publishes every decoded packet on the one-packet-lifetime
+//> `usb::RxPacketInfo` lane: @Valid from the packet's EOP, cleared at the next
+//> SOP.  No strobes anywhere.
+pub mod RxPacketCore {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming bus_reset : Bit
+    incoming dt_rd_addr : Word[6]
+    //> The device address (owned by endpoint::Ep0): the token match is
+    //> decoded ONCE here, next to the lane registers, and re-driven as
+    //> registered facts -- triplicating the decode in every claiming
+    //> endpoint cost placement margin on every seed (PnR A/B).
+    incoming dev_addr : Word[7]
+
+    server socket rx of phy::RxBitStream
+
+    // ---- the rx socket, matched into framing events ---------------------
+    wire inp : Valid[Bit] {
+        it := match rx.event {
+            with @Valid(@Bit(data)) => @Valid(data)
+            else                    => @Invalid()
+        }
+    }
+    wire sop : Bit {
+        it := match rx.event {
+            with @Valid(@Sop()) => true
+            else                => false
+        }
+    }
+    wire eop : Bit {
+        it := match rx.event {
+            with @Valid(@Eop()) => true
+            else                => false
+        }
+    }
+    wire pkt_err : Bit {
+        it := rx.error
+    }
+
+    wire bit_i : Bit {
+        it := match inp {
+            with @Valid(b)  => b
+            with @Invalid() => false
+        }
+    }
+    wire bit_valid : Bit {
+        it := match inp {
+            with @Valid(?)  => true
+            with @Invalid() => false
+        }
+    }
+
+
+    wire pid_new : Word[8] {
+        it := word(bit_i, pid_r[8..1])
+    }
+    wire dt_wr : Bit {
+        it := bit_valid && !pkt_err && (st == #Body) && sec && (n3 == 7w3)
+    }
+
+    reg ram_write_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => dt_wr && !bc[6]
+        }
+    }
+    reg ram_write_addr_r : Word[6] {
+        initial it <= 0w6
+        it <= bc[6..0]
+    }
+    reg head_write_r : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            else => word(dt_wr && (bc == 7w7), dt_wr && (bc == 6w7),
+            dt_wr && (bc == 5w7), dt_wr && (bc == 4w7),
+            dt_wr && (bc == 3w7), dt_wr && (bc == 2w7),
+            dt_wr && (bc == 1w7), dt_wr && (bc == 0w7))
+        }
+    }
+
+    mod crc5 of crc::Crc5 {
+        it.clock   := clock
+        it.reset   := sop || reset || bus_reset
+        it.advance := bit_valid && (st == #Body) && !sec
+        && (nb >= 8w5) && (nb < 24w5)
+        it.din     := bit_i
+    }
+    mod crc16 of crc::Crc16 {
+        it.clock := clock
+        it.reset := sop || reset || bus_reset
+        it.adv   := bit_valid && (st == #Body) && sec
+        it.din   := bit_i
+    }
+
+    reg crc5_res_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => crc5.crc == 12w5
+        }
+    }
+    reg crc16_res_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => crc16.crc == 0x800dw16
+        }
+    }
+
+    reg st : RxPktState {
+        initial it <= #Idle
+        it <= if {
+            when reset || bus_reset => #Idle
+            when sop             => #Sync
+            when eop             => #Idle
+            when bit_valid && !pkt_err => mux(it == #Sync && nb == 7w5, #Body, it)
+            else => it
+        }
+    }
+
+    reg nb : Word[5] {
+        initial it <= 0w5
+        it <= if {
+            when reset || bus_reset => 0w5
+            when sop             => 0w5
+            when bit_valid && !pkt_err match st {
+                with #Sync => mux(it == 7w5, 0w5, it + 1w5)
+                with #Body if {
+                    when sec     => it
+                    when it == 7w5 => mux(pid_new[2..0] == 3w2, 24w5, 8w5)
+                    else           => it + 1w5
+                }
+                else => it
+            }
+            else => it
+        }
+    }
+
+    reg n3 : Word[3] {
+        initial it <= 0w3
+        it <= if {
+            when reset || bus_reset => 0w3
+            when sop             => 0w3
+            when bit_valid && !pkt_err match st {
+                with #Sync => mux(nb == 7w5, 0w3, it)
+                with #Body => mux(sec,
+                it + 1w3,
+                mux(nb == 7w5 && pid_new[2..0] == 3w2, 0w3, it))
+                else => it
+            }
+            else => it
+        }
+    }
+
+    reg pid_r : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when sop             => 0w8
+            when bit_valid && !pkt_err
+            && (st == #Body) && !sec && (nb < 8w5) => pid_new
+            else => it
+        }
+    }
+
+    reg tk_sh : Word[11] {
+        initial it <= 0w11
+        it <= if {
+            when reset || bus_reset => 0w11
+            when sop             => 0w11
+            when bit_valid && !pkt_err
+            && (st == #Body) && !sec
+            && (nb >= 8w5) && (nb < 19w5) => word(bit_i, it[11..1])
+            else => it
+        }
+    }
+
+    reg bshift : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when sop             => 0w8
+            when bit_valid && !pkt_err
+            && (st == #Body) && sec => word(bit_i, it[8..1])
+            else => it
+        }
+    }
+
+    reg bc : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset || bus_reset => 0w7
+            when sop             => 0w7
+            when bit_valid && !pkt_err
+            && (st == #Body) && sec && (n3 == 7w3) => it + 1w7
+            else => it
+        }
+    }
+
+    reg sec : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when bit_valid && !pkt_err
+            && (st == #Body) && !it && (nb == 7w5)
+            => mux(pid_new[2..0] == 3w2, true, it)
+            else => it
+        }
+    }
+
+    reg q_pid_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when bit_valid => !classifier.bad && !pkt_err && (st == #Body) && !sec
+            else => it
+        }
+    }
+    reg q_dat_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when bit_valid => !classifier.bad && !pkt_err && (st == #Body) && sec
+            else => it
+        }
+    }
+
+    // ---- classification --------------------------------------------------
+    //> What invalidates a packet and what is worth capturing lives in one
+    //> named module (RxClassifier); the framing FSM stays whole.
+    mod classifier of RxClassifier {
+        it.clock     := clock
+        it.reset     := reset
+        it.bus_reset := bus_reset
+        it.bit_valid := bit_valid
+        it.sop       := sop
+        it.eop       := eop
+        it.pkt_err   := pkt_err
+        it.st        := st
+        it.sec       := sec
+        it.q_pid_r   := q_pid_r
+        it.q_dat_r   := q_dat_r
+        it.pid_r     := pid_r
+        it.pid_new   := pid_new
+        it.nb        := nb
+        it.n3        := n3
+        it.bc        := bc
+    }
+
+    mod ram of RxRam {
+        it.clock := clock
+        it.we    := ram_write_r
+        it.wa    := ram_write_addr_r
+        it.wd    := bshift
+        it.ra    := dt_rd_addr
+    }
+
+    //> The token record decoded (defaults read nowhere: every consumer of
+    //> the registered facts is gated by tok_match_r / tok_edge_r).
+    wire pkt_tok : usb::TokenRec {
+        it := match pkt {
+            with @Valid(@Token(t)) => t
+            else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
+        }
+    }
+
+    // ---- the one decoded-packet lane -------------------------------------
+    //> The three record latches collapsed into one Valid register of the
+    //> union type: @Valid from the packet's EOP (only one capture-enable
+    //> fires per packet), cleared at the next SOP.  The SOF merge of the
+    //> token record's addr/endp/frame reads the lane's own held value
+    //> (the previous token-family record).
+    wire held_tok : usb::TokenRec {
+        it := match pkt {
+            with @Valid(@Token(t)) => t
+            else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
+        }
+    }
+    outgoing reg pkt : Valid[usb::RxPacketInfo] {
+        initial it <= @Invalid()
+        it <= if {
+            when reset || bus_reset => @Invalid()
+            when sop                => @Invalid()
+            when eop && classifier.tok_cap => @Valid(@Token(${
+                pid=cast(pid_r[4..0]),
+                crc_ok=crc5_res_r,
+                addr=mux(classifier.sof_cap, held_tok->addr, tk_sh[7..0]),
+                endp=mux(classifier.sof_cap, held_tok->endp, tk_sh[11..7]),
+                frame=mux(classifier.sof_cap, tk_sh, held_tok->frame),
+            }))
+            when eop && classifier.hs_cap => @Valid(@Handshake(${
+                pid=cast(pid_r[4..0]),
+            }))
+            when eop && classifier.dat_cap => @Valid(@Data(${
+                pid=cast(pid_r[4..0]),
+                len=mux(bc >= 2w7, bc - 2w7, 0w7),
+                crc_ok=crc16_res_r,
+            }))
+            else => it
+        }
+    }
+
+    // ---- registered token decode (shared by every claiming endpoint) -------
+    //> The old router's decode pipeline, one copy of it, living beside the
+    //> lane it decodes: stage 1 registers the lane decode (the address/CRC
+    //> match gets its own cycle -- the 48 MHz enable cones downstream must
+    //> not carry the union decode + address compare), and the edge
+    //> register keeps the downstream claims 1-clock pulses, one per token.
+    wire tok_valid : Bit {
+        it := match pkt {
+            with @Valid(@Token(?)) => true
+            else                   => false
+        }
+    }
+    outgoing reg tok_match_r : Bit {
+        initial it <= false
+        it <= tok_valid && pkt_tok->crc_ok && (pkt_tok->addr == dev_addr)
+    }
+    outgoing reg tok_pid_r : usb::Pid {
+        initial it <= #Sof
+        it <= pkt_tok->pid
+    }
+    outgoing reg tok_endp_r : Word[4] {
+        initial it <= 0w4
+        it <= pkt_tok->endp
+    }
+    reg tok_valid_r : Bit {
+        initial it <= false
+        it <= tok_valid
+    }
+    outgoing reg tok_edge_r : Bit {
+        initial it <= false
+        it <= tok_valid && !tok_valid_r
+    }
+
+    // ---- data head window -------------------------------------------------
+    outgoing reg head0 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[0] => bshift
+            else => it
+        }
+    }
+    outgoing reg head1 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[1] => bshift
+            else => it
+        }
+    }
+    outgoing reg head2 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[2] => bshift
+            else => it
+        }
+    }
+    outgoing reg head3 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[3] => bshift
+            else => it
+        }
+    }
+    outgoing reg head4 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[4] => bshift
+            else => it
+        }
+    }
+    outgoing reg head5 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[5] => bshift
+            else => it
+        }
+    }
+    outgoing reg head6 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[6] => bshift
+            else => it
+        }
+    }
+    outgoing reg head7 : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => 0w8
+            when head_write_r[7] => bshift
+            else => it
+        }
+    }
+    outgoing dt_head : Word[64] {
+        it := word(head7, head6, head5,
+        head4, head3, head2,
+        head1, head0)
+    }
+    outgoing dt_rd_data : Word[8] {
+        it := ram.rd
+    }
+
+}
+
+//> `RxClassifier` decides what is worth capturing from the framing FSM's
+//> field registers: the capture enables (token / SOF / handshake / data),
+//> the data byte-count sanity flag, and the sticky `bad` accumulator that
+//> sums up "what invalidates a packet" (PHY error, PID complement
+//> violation, byte-count overrun).  Pure classification: it holds no
+//> record state; the lane latch lives in `RxPacketCore`.
+mod RxClassifier {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming bus_reset : Bit
+    incoming bit_valid : Bit
+    incoming sop : Bit
+    incoming eop : Bit
+    incoming pkt_err : Bit
+    incoming st : RxPktState
+    incoming sec : Bit
+    incoming q_pid_r : Bit
+    incoming q_dat_r : Bit
+    incoming pid_r : Word[8]
+    incoming pid_new : Word[8]
+    incoming nb : Word[5]
+    incoming n3 : Word[3]
+    incoming bc : Word[7]
+
+    // ---- invalidation -----------------------------------------------------
+    reg bc_is_66_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => (bc[7..3] == 4w4) && (bc[3..0] == 2w3)
+        }
+    }
+    reg pid_bad_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => bit_valid && (st == #Body) && !sec && (nb == 7w5)
+            && ((pid_new[4..0] ^ pid_new[8..4]) != 15w4)
+        }
+    }
+    reg bc66_hit_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => bit_valid && (st == #Body) && sec
+            && (n3 == 7w3) && (bc == 66w7)
+        }
+    }
+    outgoing reg bad : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop              => false
+            else => it || (bit_valid && pkt_err) || pid_bad_r || bc66_hit_r
+        }
+    }
+
+    // ---- capture enables ----------------------------------------------------
+    outgoing reg tok_cap : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when eop             => false
+            when bit_valid => q_pid_r && !pkt_err
+            && (pid_r[2..0] == 1w2) && (nb == 23w5)
+            else => it
+        }
+    }
+    outgoing reg sof_cap : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when eop             => false
+            when bit_valid => q_pid_r && !pkt_err
+            && (pid_r[2..0] == 1w2) && (nb == 23w5)
+            && (pid_r[4..0] == 5w4)
+            else => it
+        }
+    }
+    outgoing reg hs_cap : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when eop             => false
+            when bit_valid => q_pid_r && !pkt_err
+            && ((pid_r[2..0] == 0w2) || (pid_r[2..0] == 2w2))
+            && (nb == 7w5)
+            && ((pid_new[4..0] ^ pid_new[8..4]) == 15w4)
+            else => it
+        }
+    }
+    outgoing reg dat_cap : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => false
+            when eop             => false
+            when bit_valid => q_dat_r && !pkt_err && (n3 == 7w3) && dat_bc_ok_r
+            else => it
+        }
+    }
+    reg dat_bc_ok_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when sop             => it
+            when bit_valid => (bc != 0w7) && !bc_is_66_r
+            else => it
+        }
+    }
+}

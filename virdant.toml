@@ -3,3 +3,9 @@ name = "fomu-usb"
 
 [prog]
 top = "top::Top"
+
+[synth.yosys]
+flags = ["-abc2"]
+
+[pnr.nextpnr]
+seed = 1

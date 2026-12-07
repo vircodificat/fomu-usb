@@ -54,14 +54,14 @@ pub mod Top for ice40::Fomu {
     //> bytes read from the raw rx line go back to the host.
     mod echo of echo::EchoServer {
         it.clock := clock
-        it.rxd   := uart_rx_reg
-
-        uart_rx_reg <= it.txd
 
         it.usb_rx         :=: usb_controller.rx
         usb_controller.tx :=: it.usb_tx
     }
 
     // used for latency relaxation
-    reg uart_rx_reg : Bit
+    reg uart_rx_reg : Bit {
+        echo.rxd    := it
+        it          <= echo.txd
+    }
 }

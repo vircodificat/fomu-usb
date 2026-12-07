@@ -1,7 +1,8 @@
-import crc
 import endpoint
-import ice40
+import mem
 import phy
+import rx
+import tx
 
 pub socket UsbTxRx {
     outgoing dp_tx         : Bit
@@ -47,8 +48,8 @@ pub mod PowerOnReset {
 //> `TokenRec` bundles the result of decoding one token packet (SOF or
 //> SETUP/IN/OUT-style token), letting a single Valid-strobed record carry
 //> either a frame number or a device/endpoint target plus its CRC verdict.
-struct type TokenRec {
-    pid    : Word[4]
+pub struct type TokenRec {
+    pid    : Pid
     crc_ok : Bit
     addr   : Word[7]
     endp   : Word[4]
@@ -59,7 +60,7 @@ struct type TokenRec {
 //> validate and size transfers without re-parsing the PID, trusting the
 //> hardware CRC check already recorded in `crc_ok`.
 pub struct type DataRec {
-    pid    : Word[4]
+    pid    : Pid
     len    : Word[7]
     crc_ok : Bit
 }
@@ -67,19 +68,32 @@ pub struct type DataRec {
 //> `HsRec` is deliberately minimal because a handshake packet (ACK/NAK/
 //> STALL/NYET) carries no payload beyond its PID, keeping the flow-control
 //> channel a lightweight, always-valid single-word signal.
-struct type HsRec {
-    pid : Word[4]
+pub struct type HsRec {
+    pid : Pid
+}
+
+//> `RxPacketInfo` is the ONE decoded-packet lane of the receive path: a
+//> packet is a token, a data packet, or a handshake -- exactly one PID
+//> family, so the three record variants never collide.  Lifetime: the
+//> lane is @Valid from the packet's EOP and cleared at the next SOP (a
+//> one-packet-lifetime level; no strobes anywhere).
+pub union type RxPacketInfo {
+    Token(t : TokenRec)
+    Data(d : DataRec)
+    Handshake(h : HsRec)
 }
 
 
-//> The USB 2.0 §8.3.1 Table 8-1 PID type nibbles.
+//> The USB 2.0 §8.3.1 Table 8-1 PID nibbles, as received/transmitted
+//> (the low nibble of the on-wire PID byte, e.g. IN = 0x69 -> 0x9;
+//> the high nibble is the PID's complement check, never carried here).
 pub enum type Pid {
     Data0 = 0b0011w4
     Data1 = 0b1011w4
     Ack   = 0b0010w4
     Nak   = 0b1010w4
     Stall = 0b1110w4
-    In    = 0b0110w4
+    In    = 0b1001w4
     Out   = 0b0001w4
     Setup = 0b1101w4
     Sof   = 0b0101w4
@@ -93,1506 +107,120 @@ pub struct type TxRec {
     len : Word[7]
 }
 
-
-enum type RxPktState {
-    Idle = 0b00w2
-    Sync = 0b01
-    Body = 0b10
+//> Who owns the shared packetizer: which responder (EP0 reply, serial
+//> endpoint reply, EP2 NAK) the current or last transmission belongs to.
+pub enum type TxOwner {
+    None   = 0w2
+    Ep0    = 1w2
+    Serial = 2w2
+    Ep2Nak = 3w2
 }
 
-//> `RxRam` is the received-payload buffer whose independent write and read
-//> ports let the decoder stream bytes in during a packet while the consumer
-//> reads the previous packet out, so reception and consumption never block.
-mod RxRam {
-    incoming clock : Clock
-    incoming we : Bit
-    incoming wa : Word[6]
-    incoming wd : Word[8]
-    incoming ra : Word[6]
-    outgoing rd : Word[8]
 
-    mod ram of ice40::SbRam40_4k {
-        it.RCLK  := clock
-        it.WCLK  := clock
-        it.RCLKE := true
-        it.WCLKE := true
-        it.RE    := true
-        it.WE    := we
-        it.WADDR := zext(wa)
-        it.RADDR := zext(ra)
-        it.WDATA := word(0w8, wd)
-        it.MASK  := 0xFF00
-        rd       := it.RDATA[8..0]
-    }
-}
-
-//> `RxPacket` is the boundary module that converts the raw phy::RxBitStream
-//> socket into typed events for the decoder and re-exposes its records with
-//> strobes, so consumers can be driven by clean per-packet pulses rather
-//> than raw bit-level signals.
-mod RxPacket {
+//> `UsbDataArbiter` resolves the one shared-resource decision left in the
+//> receive path: who ACCEPTS an incoming DATA packet.  Endpoints claim
+//> their own tokens off the broadcast lane and state their appetite via
+//> ep0_dt_want / ser_dt_want; this module only arbitrates contention
+//> (EP0 wins), so adding an endpoint needs no edit here unless it
+//> contends for the shared DATA accept.  The EP2 stub's token claims are
+//> also fanned out here to the tx arbiter's NAK engine.
+mod UsbDataArbiter {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
-    server socket rx of phy::RxBitStream
-    incoming dt_rd_addr : Word[6]
-
-    wire inp : Valid[Bit] {
-        it := match rx.event {
-            with @Valid(@Bit(data)) => @Valid(data)
-            else                    => @Invalid()
-        }
-    }
-    wire sop : Bit {
-        it := match rx.event {
-            with @Valid(@Sop()) => true
-            else                => false
-        }
-    }
-    wire eop : Bit {
-        it := match rx.event {
-            with @Valid(@Eop()) => true
-            else                => false
-        }
-    }
-
-    mod core of RxPacketCore {
-        it.clock      := clock
-        it.reset      := reset
-        it.bus_reset  := bus_reset
-        it.inp        := inp
-        it.sop        := sop
-        it.eop        := eop
-        it.pkt_err    := rx.error
-        it.dt_rd_addr := dt_rd_addr
-    }
-
-    outgoing tok_rec : Valid[TokenRec] {
-        it := core.tok_rec
-    }
-    outgoing data_rec : Valid[DataRec] {
-        it := core.data_rec
-    }
-    outgoing hs_rec : Valid[HsRec] {
-        it := core.hs_rec
-    }
-
-    wire hs_p : HsRec {
-        it := match core.hs_rec {
-            with @Valid(h) => h
-            with @Invalid() => ${
-                pid=0w4,
-            }
-        }
-    }
-
-    outgoing tk : Valid[TokenRec] {
-        it := if {
-            when core.tk_strobe => @Valid(match core.tok_rec {
-                with @Valid(t) => t
-                with @Invalid() => ${
-                    pid=0w4,
-                    crc_ok=false,
-                    addr=0w7,
-                    endp=0w4,
-                    frame=0w11,
-                }
-            })
-            else => @Invalid()
-        }
-    }
-    outgoing dt : Valid[DataRec] {
-        it := if {
-            when core.dt_strobe => @Valid(match core.data_rec {
-                with @Valid(d) => d
-                with @Invalid() => ${
-                    pid=0w4,
-                    len=0w7,
-                    crc_ok=false,
-                }
-            })
-            else => @Invalid()
-        }
-    }
-    outgoing dt_head : Word[64] {
-        it := core.dt_head
-    }
-    outgoing dt_rd_data : Word[8] {
-        it := core.dt_rd_data
-    }
-
-    outgoing hs_valid : Bit {
-        it := core.hs_strobe
-    }
-    outgoing hs_pid : Word[4] {
-        it := hs_p->pid
-    }
-}
-
-//> `RxPacketCore` is the synchronous FSM that classifies each packet by PID
-//> family, checks PID complement and CRC5/CRC16, and streams data payload
-//> straight into RxRam, deferring record emission to EOP so only intact,
-//> validated packets are ever reported upstream.
-mod RxPacketCore {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming inp : Valid[Bit]
-    incoming sop : Bit
-    incoming eop : Bit
-    incoming pkt_err : Bit
-    incoming dt_rd_addr : Word[6]
-
-    wire bit_i : Bit {
-        it := match inp {
-            with @Valid(b)  => b
-            with @Invalid() => false
-        }
-    }
-    wire bit_valid : Bit {
-        it := match inp {
-            with @Valid(?)  => true
-            with @Invalid() => false
-        }
-    }
-
-
-    wire pid_new : Word[8] {
-        it := word(bit_i, pid_r[8..1])
-    }
-    wire dt_wr : Bit {
-        it := bit_valid && !pkt_err && (st == #Body) && sec && (n3 == 7w3)
-    }
-
-    reg ram_write_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => dt_wr && !bc[6]
-        }
-    }
-    reg ram_write_addr_r : Word[6] {
-        initial it <= 0w6
-        it <= bc[6..0]
-    }
-    reg head_write_r : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            else => word(dt_wr && (bc == 7w7), dt_wr && (bc == 6w7),
-            dt_wr && (bc == 5w7), dt_wr && (bc == 4w7),
-            dt_wr && (bc == 3w7), dt_wr && (bc == 2w7),
-            dt_wr && (bc == 1w7), dt_wr && (bc == 0w7))
-        }
-    }
-
-    mod crc5 of crc::Crc5 {
-        it.clock   := clock
-        it.reset   := sop || reset || bus_reset
-        it.advance := bit_valid && (st == #Body) && !sec
-        && (nb >= 8w5) && (nb < 24w5)
-        it.din     := bit_i
-    }
-    mod crc16 of crc::Crc16 {
-        it.clock := clock
-        it.reset := sop || reset || bus_reset
-        it.adv   := bit_valid && (st == #Body) && sec
-        it.din   := bit_i
-    }
-
-    reg bc_is_66_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => (bc[7..3] == 4w4) && (bc[3..0] == 2w3)
-        }
-    }
-    reg pid_bad_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => bit_valid && (st == #Body) && !sec && (nb == 7w5)
-            && ((pid_new[4..0] ^ pid_new[8..4]) != 15w4)
-        }
-    }
-    reg bc66_hit_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => bit_valid && (st == #Body) && sec
-            && (n3 == 7w3) && (bc == 66w7)
-        }
-    }
-    reg crc5_res_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => crc5.crc == 12w5
-        }
-    }
-    reg crc16_res_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => crc16.crc == 0x800dw16
-        }
-    }
-
-    reg bad : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop              => false
-            else => it || (bit_valid && pkt_err) || pid_bad_r || bc66_hit_r
-        }
-    }
-
-    reg st : RxPktState {
-        initial it <= #Idle
-        it <= if {
-            when reset || bus_reset => #Idle
-            when sop             => #Sync
-            when eop             => #Idle
-            when bit_valid && !pkt_err => mux(it == #Sync && nb == 7w5, #Body, it)
-            else => it
-        }
-    }
-
-    reg nb : Word[5] {
-        initial it <= 0w5
-        it <= if {
-            when reset || bus_reset => 0w5
-            when sop             => 0w5
-            when bit_valid && !pkt_err match st {
-                with #Sync => mux(it == 7w5, 0w5, it + 1w5)
-                with #Body if {
-                    when sec     => it
-                    when it == 7w5 => mux(pid_new[2..0] == 3w2, 24w5, 8w5)
-                    else           => it + 1w5
-                }
-                else => it
-            }
-            else => it
-        }
-    }
-
-    reg n3 : Word[3] {
-        initial it <= 0w3
-        it <= if {
-            when reset || bus_reset => 0w3
-            when sop             => 0w3
-            when bit_valid && !pkt_err match st {
-                with #Sync => mux(nb == 7w5, 0w3, it)
-                with #Body => mux(sec,
-                it + 1w3,
-                mux(nb == 7w5 && pid_new[2..0] == 3w2, 0w3, it))
-                else => it
-            }
-            else => it
-        }
-    }
-
-    reg pid_r : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when sop             => 0w8
-            when bit_valid && !pkt_err
-            && (st == #Body) && !sec && (nb < 8w5) => pid_new
-            else => it
-        }
-    }
-
-    reg tk_sh : Word[11] {
-        initial it <= 0w11
-        it <= if {
-            when reset || bus_reset => 0w11
-            when sop             => 0w11
-            when bit_valid && !pkt_err
-            && (st == #Body) && !sec
-            && (nb >= 8w5) && (nb < 19w5) => word(bit_i, it[11..1])
-            else => it
-        }
-    }
-
-    reg bshift : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when sop             => 0w8
-            when bit_valid && !pkt_err
-            && (st == #Body) && sec => word(bit_i, it[8..1])
-            else => it
-        }
-    }
-
-    reg bc : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset || bus_reset => 0w7
-            when sop             => 0w7
-            when bit_valid && !pkt_err
-            && (st == #Body) && sec && (n3 == 7w3) => it + 1w7
-            else => it
-        }
-    }
-
-    reg sec : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when bit_valid && !pkt_err
-            && (st == #Body) && !it && (nb == 7w5)
-            => mux(pid_new[2..0] == 3w2, true, it)
-            else => it
-        }
-    }
-
-    reg q_pid_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when bit_valid => !bad && !pkt_err && (st == #Body) && !sec
-            else => it
-        }
-    }
-    reg q_dat_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when bit_valid => !bad && !pkt_err && (st == #Body) && sec
-            else => it
-        }
-    }
-
-    reg tok_cap : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when eop             => false
-            when bit_valid => q_pid_r && !pkt_err
-            && (pid_r[2..0] == 1w2) && (nb == 23w5)
-            else => it
-        }
-    }
-    reg sof_cap : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when eop             => false
-            when bit_valid => q_pid_r && !pkt_err
-            && (pid_r[2..0] == 1w2) && (nb == 23w5)
-            && (pid_r[4..0] == 5w4)
-            else => it
-        }
-    }
-    reg hs_cap : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when eop             => false
-            when bit_valid => q_pid_r && !pkt_err
-            && ((pid_r[2..0] == 0w2) || (pid_r[2..0] == 2w2))
-            && (nb == 7w5)
-            && ((pid_new[4..0] ^ pid_new[8..4]) == 15w4)
-            else => it
-        }
-    }
-    reg dat_cap : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => false
-            when eop             => false
-            when bit_valid => q_dat_r && !pkt_err && (n3 == 7w3) && dat_bc_ok_r
-            else => it
-        }
-    }
-    reg dat_bc_ok_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when sop             => it
-            when bit_valid => (bc != 0w7) && !bc_is_66_r
-            else => it
-        }
-    }
-
-    mod ram of RxRam {
-        it.clock := clock
-        it.we    := ram_write_r
-        it.wa    := ram_write_addr_r
-        it.wd    := bshift
-        it.ra    := dt_rd_addr
-    }
-
-    mod tokrec of RxTokenRec {
-        it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := bus_reset
-        it.eop       := eop
-        it.cap       := tok_cap
-        it.sof_cap   := sof_cap
-        it.pid_r     := pid_r
-        it.sh        := tk_sh
-        it.crc5_res  := crc5_res_r
-    }
-    outgoing tok_rec   : Valid[TokenRec] {
-        it := tokrec.rec
-    }
-    outgoing tk_strobe : Bit {
-        it := tokrec.strobe
-    }
-
-    mod datarec of RxDataRec {
-        it.clock          := clock
-        it.reset          := reset
-        it.bus_reset      := bus_reset
-        it.eop            := eop
-        it.cap            := dat_cap
-        it.pid_r          := pid_r
-        it.bc             := bc
-        it.head_write     := head_write_r
-        it.completed_byte := bshift
-        it.crc16_res      := crc16_res_r
-    }
-    outgoing data_rec  : Valid[DataRec] {
-        it := datarec.rec
-    }
-    outgoing dt_strobe : Bit {
-        it := datarec.strobe
-    }
-    outgoing dt_head : Word[64] {
-        it := word(datarec.head7, datarec.head6, datarec.head5,
-        datarec.head4, datarec.head3, datarec.head2,
-        datarec.head1, datarec.head0)
-    }
-    outgoing dt_rd_data : Word[8] {
-        it := ram.rd
-    }
-
-    mod hsrec of RxHandshakeRec {
-        it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := bus_reset
-        it.eop       := eop
-        it.cap       := hs_cap
-        it.pid_r     := pid_r
-    }
-    outgoing hs_rec    : Valid[HsRec] {
-        it := hsrec.rec
-    }
-    outgoing hs_strobe : Bit {
-        it := hsrec.strobe
-    }
-
-}
-
-//> `RxTokenRec` latches the last valid token's address/endpoint/frame so an
-//> incoming SOF (which carries only a frame number) can update just the
-//> frame field while the device address and endpoint persist unchanged.
-mod RxTokenRec {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming eop : Bit
-    incoming cap : Bit
-    incoming sof_cap : Bit
-    incoming pid_r : Word[8]
-    incoming sh : Word[11]
-    incoming crc5_res : Bit
-
-    wire held_addr   : Word[7] {
-        it := match rec {
-            with @Valid(t) => t->addr
-            with @Invalid() => 0w7
-        }
-    }
-    wire held_endp   : Word[4] {
-        it := match rec {
-            with @Valid(t) => t->endp
-            with @Invalid() => 0w4
-        }
-    }
-    wire held_frame  : Word[11] {
-        it := match rec {
-            with @Valid(t) => t->frame
-            with @Invalid() => 0w11
-        }
-    }
-    outgoing reg rec : Valid[TokenRec] {
-        initial it <= @Invalid()
-        it <= if {
-            when reset || bus_reset => @Invalid()
-            when eop && cap => @Valid(${
-                pid=pid_r[4..0],
-                crc_ok=crc5_res,
-                addr=mux(sof_cap, held_addr, sh[7..0]),
-                endp=mux(sof_cap, held_endp, sh[11..7]),
-                frame=mux(sof_cap, sh, held_frame),
-            })
-            else => it
-        }
-    }
-    outgoing reg strobe : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => eop && cap
-        }
-    }
-}
-
-//> `RxHandshakeRec` latches the handshake PID exactly once at end-of-packet,
-//> turning a transient on-wire token into a held record so downstream
-//> consumers (which run later than the packet) can still see the ACK/NAK.
-mod RxHandshakeRec {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming eop : Bit
-    incoming cap : Bit
-    incoming pid_r : Word[8]
-
-    outgoing reg rec : Valid[HsRec] {
-        initial it <= @Invalid()
-        it <= if {
-            when reset || bus_reset => @Invalid()
-            when eop && cap => @Valid(${pid=pid_r[4..0]})
-            else => it
-        }
-    }
-    outgoing reg strobe : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => eop && cap
-        }
-    }
-}
-
-//> `RxDataRec` freezes a data packet's outcome (PID, payload length after
-//> the two CRC bytes, CRC pass/fail) at end-of-packet so the byte stream
-//> can be processed after the wire event, and keeps the first payload
-//> bytes in head registers for immediate header dispatch.
-mod RxDataRec {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming eop : Bit
-    incoming cap : Bit
-    incoming pid_r : Word[8]
-    incoming bc : Word[7]
-    incoming head_write : Word[8]
-    incoming completed_byte : Word[8]
-    incoming crc16_res : Bit
-
-    outgoing reg rec : Valid[DataRec] {
-        initial it <= @Invalid()
-        it <= if {
-            when reset || bus_reset => @Invalid()
-            when eop && cap => @Valid(${
-                pid=pid_r[4..0],
-                len=mux(bc >= 2w7, bc - 2w7, 0w7),
-                crc_ok=crc16_res,
-            })
-            else => it
-        }
-    }
-    outgoing reg strobe : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => eop && cap
-        }
-    }
-
-    outgoing reg head0 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[0] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head1 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[1] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head2 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[2] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head3 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[3] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head4 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[4] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head5 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[5] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head6 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[6] => completed_byte
-            else => it
-        }
-    }
-    outgoing reg head7 : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => 0w8
-            when head_write[7] => completed_byte
-            else => it
-        }
-    }
-}
-
-//> `TxFifo` decouples byte producers from the bit-serial USB transmitter,
-//> absorbing bursts so transmit pacing is never limited by the producer;
-//> its small size reflects that the consumer drains at a predictable rate.
-mod TxFifo {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming wr_en : Bit
-    incoming wr_data : Word[8]
-    incoming rd_en : Bit
-    outgoing rd_data : Word[8] {
-        it := mem[dyn rd_ptr]
-    }
-    outgoing count : Word[7] {
-        it := cnt
-    }
-    outgoing full : Bit {
-        it := cnt == 16w7
-    }
-    outgoing empty : Bit {
-        it := cnt == 0w7
-    }
-
-    reg wr_ptr : Word[4] {
-        initial it <= 0w4
-        it <= if {
-            when reset => 0w4
-            when wr_en => it + 1w4
-            else       => it
-        }
-    }
-
-    reg rd_ptr : Word[4] {
-        initial it <= 0w4
-        it <= if {
-            when reset => 0w4
-            when rd_en => it + 1w4
-            else       => it
-        }
-    }
-
-    reg cnt : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset           => 0w7
-            when wr_en && !rd_en => it + 1w7
-            when rd_en && !wr_en => it - 1w7
-            else                 => it
-        }
-    }
-
-    memory mem[16] : Word[8] {
-        if {
-            when wr_en {
-                it[dyn wr_ptr] <= wr_data
-            }
-        }
-    }
-}
-
-//> `RxFifo` absorbs a full received packet burst from the fixed-rate USB
-//> side so the slower byte-stream consumer can drain at its own pace;
-//> its depth matches one maximum-size packet, letting producers back off
-//> on full rather than dropping bytes.
-mod RxFifo {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming wr_en : Bit
-    incoming wr_data : Word[8]
-    incoming rd_en : Bit
-    outgoing reg rd_data : Word[8] {
-        it <= mem[dyn rd_ptr]
-    }
-    outgoing count : Word[7] {
-        it := cnt
-    }
-    outgoing full : Bit {
-        it := cnt == 64w7
-    }
-    outgoing empty : Bit {
-        it := cnt == 0w7
-    }
-
-    reg wr_ptr : Word[6] {
-        initial it <= 0w6
-        it <= if {
-            when reset => 0w6
-            when wr_en => it + 1w6
-            else       => it
-        }
-    }
-
-    reg rd_ptr : Word[6] {
-        initial it <= 0w6
-        it <= if {
-            when reset => 0w6
-            when rd_en => it + 1w6
-            else       => it
-        }
-    }
-
-    reg cnt : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset           => 0w7
-            when wr_en && !rd_en => it + 1w7
-            when rd_en && !wr_en => it - 1w7
-            else                 => it
-        }
-    }
-
-    memory mem[64] : Word[8] {
-        if {
-            when wr_en {
-                it[dyn wr_ptr] <= wr_data
-            }
-        }
-    }
-}
-
-//> `SnapRam` provides a dual-port snapshot buffer so captured data can be
-//> written by the capture path while the read side fetches it independently;
-//> write is confined to the lower half of the block so reads from the
-//> rest of the RAM never collide with capture data.
-mod SnapRam {
-    incoming clock : Clock
-    incoming we : Bit
-    incoming wa : Word[7]
-    incoming wd : Word[8]
-    incoming ra : Word[7]
-    outgoing rd : Word[8]
-
-    mod ram of ice40::SbRam40_4k {
-        it.RCLK  := clock
-        it.WCLK  := clock
-        it.RCLKE := true
-        it.WCLKE := true
-        it.RE    := true
-        it.WE    := we && !wa[6]
-        it.WADDR := zext(wa)
-        it.RADDR := zext(ra)
-        it.WDATA := word(0w8, wd)
-        it.MASK  := 0xFF00
-        rd       := it.RDATA[8..0]
-    }
-}
-
-//> `DescRom` holds the immutable USB descriptor image (built from an
-//> external file at synthesis time) as a byte-addressed lookup, letting
-//> enumeration requests be served from a constant table instead of
-//> runtime logic.
-mod DescRom {
-    incoming clock : Clock
-    incoming ra : Word[8]
-    outgoing reg rd : Word[8] {
-        it <= mem[dyn ra]
-    }
-
-    @image("mem/desc_rom.bin")
-    memory mem[256] : Word[8]
-}
-
-//> `UsbTokenRouter` is the demultiplexer that turns a shared decode of
-//> every incoming token into latched, endpoint-specific claims, so that
-//> each endpoint module sees only a stable "this transaction targets me"
-//> pulse instead of having to re-check CRC, address, and PID itself.
-mod UsbTokenRouter {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming dev_addr : Word[7]
-    incoming tk : Valid[TokenRec]
-    incoming dt : Valid[DataRec]
-    incoming hs_valid : Bit
-    incoming hs : Valid[HsRec]
-    incoming ep0_busy : Bit
-    incoming ep0_stalling : Bit
+    incoming pkt : Valid[RxPacketInfo]
+    incoming ep0_dt_want : Bit
+    incoming ser_dt_want : Bit
     incoming ep0_wait_ack : Bit
-    incoming ser_busy : Bit
     incoming ser_ack_wait : Bit
+    //> The shared token decode's registered facts (see usb::RxPacketCore).
+    incoming tok_match_r : Bit
+    incoming tok_pid_r : Pid
+    incoming tok_endp_r : Word[4]
+    incoming tok_edge_r : Bit
 
-    reg tk_pid_r  : Word[4] {
-        initial it <= 0w4
-        it <= match tk {
-            with @Valid(t) => t->pid
-            with @Invalid() => it
+    // ---- the broadcast lane, decoded ---------------------------------------
+    wire dat_valid : Bit {
+        it := match pkt {
+            with @Valid(@Data(?)) => true
+            else                  => false
         }
     }
-    reg tk_endp_r : Word[4] {
-        initial it <= 0w4
-        it <= match tk {
-            with @Valid(t) => t->endp
-            with @Invalid() => it
-        }
+    reg dat_valid_r : Bit {
+        initial it <= false
+        it <= dat_valid
     }
-    wire hs_pid   : Word[4] {
-        it := match hs {
-            with @Valid(h) => h->pid
-            with @Invalid() => 0w4
-        }
+    // ---- registered decode stage -------------------------------------------
+    //> The union decode (variant tag) gets its own cycle; the grants below
+    //> must not carry it.  The token facts arrive pre-decoded and
+    //> registered from usb::RxPacketCore.
+    reg dat_edge_r : Bit {
+        initial it <= false
+        it <= dat_valid && !dat_valid_r
     }
 
-    reg tok_v_r : Bit {
+    // ---- DATA accept arbitration -------------------------------------------
+    //> 1-clock grants: the endpoints' accept logic is registered, so a
+    //> grant must not outlive the packet.  EP0's appetite wins over the
+    //> serial endpoint's.
+    outgoing reg ep0_dt_take : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            else => match tk {
-                with @Valid(t) => t->crc_ok && (t->addr == dev_addr)
-                with @Invalid() => false
-            }
+            else => ep0_dt_want && dat_edge_r
         }
     }
-
-    outgoing reg ep0_tk_setup_r : Bit {
+    outgoing reg ser_dt_take : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 13w4) && (tk_endp_r == 0w4)
+            else => ser_dt_want && !ep0_dt_want && dat_edge_r
         }
     }
-    outgoing reg ep0_tk_in_r : Bit {
+
+    // ---- ACK routing ---------------------------------------------------------
+    //> EP0's wait wins over the serial endpoint's (the old router's rule,
+    //> kept bit-identical).  ACK routing lives on the RX side WITH the
+    //> endpoints, NOT as a tx-side ownership signal into them: a tx→rx
+    //> crossing net in the endpoints' enable cones cost ~1.5 MHz of
+    //> placement margin across every seed (PnR A/B, 2026-12-06).
+    wire hs_is_ack : Bit {
+        it := match pkt {
+            with @Valid(@Handshake(h)) => h->pid == #Ack
+            else                       => false
+        }
+    }
+    reg hs_ack_r : Bit {
+        initial it <= false
+        it <= hs_is_ack
+    }
+    outgoing hs_to_ep0 : Bit dependson ep0_wait_ack {
+        it := hs_ack_r && ep0_wait_ack
+    }
+    outgoing hs_to_serial : Bit dependson ep0_wait_ack, ser_ack_wait {
+        it := hs_ack_r && !ep0_wait_ack && ser_ack_wait
+    }
+
+    // ---- EP2 stub claims -----------------------------------------------------
+    outgoing reg ep2_tk_in : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 9w4) && (tk_endp_r == 0w4)
+            else => tok_edge_r && tok_match_r && (tok_pid_r == #In) && (tok_endp_r == 2w4)
         }
     }
-    outgoing reg ep0_tk_out_r : Bit {
+    outgoing reg ep2_tk_out : Bit {
         initial it <= false
         it <= if {
             when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 1w4) && (tk_endp_r == 0w4)
+            else => tok_edge_r && tok_match_r && (tok_pid_r == #Out) && (tok_endp_r == 2w4)
         }
-    }
-    outgoing reg ser_tk_in_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 9w4) && (tk_endp_r == 1w4)
-        }
-    }
-    outgoing reg ser_tk_out_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 1w4) && (tk_endp_r == 1w4)
-        }
-    }
-    outgoing reg ep2_tk_in_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 9w4) && (tk_endp_r == 2w4)
-        }
-    }
-    outgoing reg ep2_tk_out_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => tok_v_r && (tk_pid_r == 1w4) && (tk_endp_r == 2w4)
-        }
-    }
-
-    reg last_out_ep0 : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when tok_v_r => (tk_pid_r == 1w4) && (tk_endp_r == 0w4)
-            else => it
-        }
-    }
-
-    wire ep0_data_take : Bit {
-        it := ep0_busy || (ep0_stalling && last_out_ep0)
-    }
-    wire ep0_dt_gate   : Bit {
-        it := match dt {
-            with @Valid(?) => ep0_data_take
-            with @Invalid() => false
-        }
-    }
-    outgoing reg ep0_dt_valid_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => ep0_dt_gate
-        }
-    }
-    outgoing ser_dt_valid : Bit dependson dt, ep0_busy, ep0_stalling, ser_busy {
-        it := match dt {
-            with @Valid(?) => ser_busy && !ep0_data_take
-            with @Invalid() => false
-        }
-    }
-
-    outgoing ep0_hs_ack : Bit dependson hs_valid, hs, ep0_wait_ack {
-        it := hs_valid && (hs_pid == 2w4) && ep0_wait_ack
-    }
-    outgoing ser_hs_ack : Bit dependson hs_valid, hs, ep0_wait_ack, ser_ack_wait {
-        it := hs_valid && (hs_pid == 2w4) && !ep0_wait_ack && ser_ack_wait
-    }
-}
-
-//> `TxPacket` is the single serialization engine for all outbound
-//> traffic: it emits the PID (with its complement), streams payload
-//> bytes from a fetch interface, appends the CRC16 only for data
-//> packets, and drives the PHY bit stream — letting the arbiter pick
-//> which response gets transmitted.
-pub mod TxPacket {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming tx_start : Valid[TxRec]
-
-    client socket tx of phy::TxBitStream
-        where it.start dependson tx_start
-    {
-        it.start   := start_i
-        it.raw_bit := if {
-            when raw_bit_valid => @Valid(raw_bit_r)
-            else               => @Invalid()
-        }
-        unused it.done
-    }
-
-    client socket fetch of FetchRequest {
-        it.addr := preload_bit[10..3]
-    }
-
-    wire tx_start_valid : Bit {
-        it := match tx_start {
-            with @Valid(?) => true
-            with @Invalid()       => false
-        }
-    }
-    wire tx_pid : Pid {
-        it := match tx_start {
-            with @Valid(rec) => rec->pid
-            with @Invalid()  => #Data0
-        }
-    }
-    wire tx_len : Word[7] {
-        it := match tx_start {
-            with @Valid(rec) => rec->len
-            with @Invalid()  => 0w7
-        }
-    }
-    wire start_i : Bit {
-        it := tx_start_valid && tx.ready
-    }
-    //> (USB 2.0 §8.3.5: data packets carry a CRC16; handshakes and
-    //> tokens do not)
-    wire is_data : Bit {
-        it := match pid_r {
-            with #Data0 => true
-            with #Data1 => true
-            else        => false
-        }
-    }
-    wire tx_pid_data : Bit {
-        it := match tx_pid {
-            with #Data0 => true
-            with #Data1 => true
-            else        => false
-        }
-    }
-    wire bit_in_byte : Word[3] {
-        it := bit_count[3..0]
-    }
-    wire pid_comp_index : Word[3] {
-        it := bit_in_byte - 4w3
-    }
-    wire pid_bits : Word[4] {
-        it := cast(pid_r)
-    }
-    wire preload_bit : Word[10] {
-        it := bit_count - 9w10
-    }
-    wire raw_bit_c : Bit {
-        it := if {
-            when bit_count < 8w10 => bit_count == 7w10
-            when bit_count < 16w10 => mux(bit_in_byte < 4w3,
-            pid_bits[dyn bit_in_byte[2..0]],
-            !pid_bits[dyn pid_comp_index[2..0]])
-            when is_data && (bit_count < payload_end_r) =>
-                tx_byte_r[dyn bit_in_byte]
-            when is_data => crc_shift[15]
-            else => false
-        }
-    }
-    wire crc_wire : Word[16] {
-        it := crc16.crc ^ 65535w16
-    }
-
-
-    reg payload_end_r : Word[10] {
-        initial it <= 0w10
-        it <= if {
-            when reset => 0w10
-            when start_i => word(tx_len, 0w3) + 16w10
-            else => it
-        }
-    }
-    reg total_bits_r : Word[10] {
-        initial it <= 0w10
-        it <= if {
-            when reset => 0w10
-            when start_i => word(tx_len, 0w3) + mux(tx_pid_data, 32w10, 16w10)
-            else => it
-        }
-    }
-    reg pid_r : Pid {
-        initial it <= #Data0
-        it <= if {
-            when reset => #Data0
-            when start_i => tx_pid
-            else => it
-        }
-    }
-
-    reg bit_count : Word[10] {
-        initial it <= 0w10
-        it <= if {
-            when reset => 0w10
-            when start_i => 0w10
-            when tx.consume => it + 1w10
-            else => it
-        }
-    }
-
-
-    reg tx_byte_r : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when byte_load => fetch.data
-            else => it
-        }
-    }
-    reg raw_bit_r : Bit {
-        initial it <= false
-        it <= raw_bit_c
-    }
-    reg raw_bit_valid : Bit {
-        initial it <= false
-        it <= if {
-            when reset => false
-            else => bit_count < total_bits_r
-        }
-    }
-    wire byte_load : Bit {
-        it := raw_bit_valid && (bit_count[3..0] == 0w3) && (bit_count >= 16w10)
-    }
-    reg consume_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset => false
-            else => tx.consume
-        }
-    }
-    reg payload_window_r : Bit {
-        initial it <= false
-        it <= is_data && (bit_count >= 16w10) && (bit_count < payload_end_r)
-    }
-    wire crc_load : Bit {
-        it := consume_r && (bit_count == payload_end_r)
-    }
-    reg crc_shift : Word[16] {
-        initial it <= 0w16
-        it <= if {
-            when reset => 0w16
-            when crc_load => crc_wire
-            when consume_r => word(it[15..0], false)
-            else => it
-        }
-    }
-
-    //> (USB 2.0 §8.3.5.2: G(X) = X^16 + X^15 + X^2 + 1, all-ones
-    //> seed; §8.3.5: CRC computed before stuffing, complemented and
-    //> sent MSb first)
-    mod crc16 of crc::Crc16 {
-        it.clock := clock
-        it.reset := start_i
-        it.adv   := tx.consume && payload_window_r
-        it.din   := raw_bit_r
-    }
-}
-
-//> `UsbArbiter` prevents transmit contention by letting exactly one
-//> pending responder (EP0 reply, serial endpoint reply, or an EP2 NAK)
-//> own the shared packetizer at a time, releasing ownership only when
-//> the transmission finishes.
-mod UsbArbiter {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming ep0_req : Bit
-    incoming ep0_pid : Pid
-    incoming ep0_len : Word[7]
-    incoming ser_req : Bit
-    incoming ser_pid : Pid
-    incoming ser_len : Word[7]
-    incoming ep2_tk_in : Bit
-    incoming ep2_tk_out : Bit
-    incoming tx_done : Bit
-
-    reg ep2_nak_req : Bit {
-        initial it <= false
-        it <= if {
-            when reset => false
-            else => ep2_tk_in || ep2_tk_out
-        }
-    }
-
-    wire resp_pend : Bit {
-        it := ep0_req || ser_req || ep2_nak_req
-    }
-    outgoing reg tx_owner : Word[2] {
-        initial it <= 0w2
-        it <= if {
-            when reset => 0w2
-            when resp_pend if {
-                when ep0_req => 1w2
-                when ser_req => 2w2
-                else         => 3w2
-            }
-            when tx_done => 0w2
-            else => it
-        }
-    }
-    outgoing tx_start : Valid[TxRec] dependson ep0_req, ep0_pid, ep0_len, ser_req, ser_pid, ser_len {
-        it := if {
-            when resp_pend => @Valid(${
-                pid=if {
-                    when ep0_req=> ep0_pid
-                    when ser_req=> ser_pid
-                    else=> #Nak
-                },
-                len = if {
-                    when ep0_req => ep0_len
-                    when ser_req => ser_len
-                    else         => 0w7
-                },
-            })
-            else => @Invalid()
-        }
-    }
-}
-
-//> `UsbSnapshotLoader` freezes a serial-EP response into a tiny snapshot
-//> RAM at tx_start time so the packet transmitter can fetch bytes at its
-//> own pace without contending with the live FIFO head, which would
-//> otherwise move (or empty) mid-packet.
-mod UsbSnapshotLoader {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming tx_start : Valid[TxRec]
-    incoming ser_req : Bit
-    incoming ser_fresh : Bit
-    incoming fifo_head : Word[8]
-    incoming rd_addr : Word[7]
-
-    wire tx_start_valid : Bit {
-        it := match tx_start {
-            with @Valid(?) => true
-            with @Invalid()       => false
-        }
-    }
-    wire tx_len : Word[7] {
-        it := match tx_start {
-            with @Valid(rec) => rec->len
-            with @Invalid()  => 0w7
-        }
-    }
-
-    wire arm_fresh : Bit {
-        it := tx_start_valid && ser_req && ser_fresh
-    }
-    outgoing reg load_run : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when arm_fresh => tx_len != 0w7
-            when it        => any(rem[7..1])
-            else => it
-        }
-    }
-    reg li : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset || bus_reset => 0w7
-            when arm_fresh => 0w7
-            when load_run => it + 1w7
-            else => it
-        }
-    }
-    reg rem : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset || bus_reset => 0w7
-            when arm_fresh => tx_len
-            when load_run => it - 1w7
-            else => it
-        }
-    }
-    mod snapram of SnapRam {
-        it.clock := clock
-        it.we    := load_run && !arm_fresh && !(reset || bus_reset)
-        it.wa    := li
-        it.wd    := fifo_head
-        it.ra    := rd_addr
-    }
-    outgoing snap_rd : Word[8] {
-        it := snapram.rd
-    }
-}
-
-//> `UsbByteStream` is the bulk endpoint's data plane: it adapts packet-level
-//> transfers to simple byte pipes by bursting whole received payloads into a
-//> FIFO only when 64 bytes of room exist (so a packet never straddles the
-//> buffer), backpressuring the host accordingly, and queueing outgoing bytes
-//> for the loader to snapshot.
-mod UsbByteStream {
-    incoming clock : Clock
-    incoming reset : Bit
-    incoming bus_reset : Bit
-    incoming ser_accept : Bit
-    incoming dat : Valid[DataRec]
-    incoming dt_rd_data : Word[8]
-
-    wire dt     : DataRec {
-        it := match dat {
-            with @Valid(d) => d
-            with @Invalid() => ${
-                pid=0w4,
-                len=0w7,
-                crc_ok=false,
-            }
-        }
-    }
-    wire dt_len : Word[7] {
-        it := dt->len
-    }
-    incoming tx_pop : Bit
-
-    client socket rx of Pipe[Word[8]]
-    server socket tx of Pipe[Word[8]]
-
-    mod rxfifo of RxFifo {
-        it.clock   := clock
-        it.reset   := reset || bus_reset
-        it.wr_en   := rx_push_run_d
-        it.wr_data := dt_rd_data
-        it.rd_en   := rx_pop_d
-    }
-    mod txfifo of TxFifo {
-        it.clock   := clock
-        it.reset   := reset || bus_reset
-        it.wr_en   := txfifo_wr_d
-        it.wr_data := tx_byte_d
-        it.rd_en   := tx_pop
-    }
-
-    reg tx_ready : Bit {
-        initial it <= false
-        it <= !txfifo.full
-        tx.ready := it
-    }
-
-    wire tx_push : Bit {
-        it := match tx.data {
-            with @Valid(?) => true
-            with @Invalid()       => false
-        }
-    }
-    wire tx_byte : Word[8] {
-        it := match tx.data {
-            with @Valid(b) => b
-            with @Invalid() => 0w8
-        }
-    }
-    reg txfifo_wr_d : Bit {
-        initial it <= false
-        it <= tx_push && !txfifo.full
-    }
-    reg tx_byte_d : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when tx_push => tx_byte
-            else         => it
-        }
-    }
-    outgoing tx_head : Word[8] {
-        it := txfifo.rd_data
-    }
-    reg tx_nonempty_r    : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => !txfifo.empty
-        }
-    }
-    outgoing tx_nonempty : Bit {
-        it := tx_nonempty_r
-    }
-    outgoing tx_count : Word[7] {
-        it := txfifo.count
-    }
-    outgoing tx_room : Word[7] {
-        it := 16w7 - txfifo.count
-    }
-
-    reg rx_pop_d : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => !rxfifo.empty && !(rxfifo.count == 1w7 && it)
-            && (txfifo.count < 13w7) && rx.ready
-        }
-    }
-    reg rx_valid_r : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => rx_pop_d
-        }
-    }
-    reg rx_data : Word[8] {
-        initial it <= 0w8
-        it <= if {
-            when reset || bus_reset => it
-            else => rxfifo.rd_data
-        }
-    }
-    reg rx_valid : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => rx_valid_r
-        }
-    }
-    wire rx_payload : Valid[Word[8]] {
-        it      := if {
-            when rx_valid => @Valid(rx_data)
-            else          => @Invalid()
-        }
-    }
-    rx.data := rx_payload
-
-    reg rx_push_run   : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            when ser_accept => (dt_len != 0w7) && !rxfifo.full
-            when it         => any(push_rem[7..1])
-            else => it
-        }
-    }
-    reg rx_push_run_d : Bit {
-        initial it <= false
-        it <= if {
-            when reset || bus_reset => false
-            else => rx_push_run
-        }
-    }
-    outgoing reg push_i : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset || bus_reset => 0w7
-            when ser_accept => 0w7
-            when rx_push_run => it + 1w7
-            else => it
-        }
-    }
-    reg push_rem        : Word[7] {
-        initial it <= 0w7
-        it <= if {
-            when reset || bus_reset => 0w7
-            when ser_accept => dt_len
-            when rx_push_run => it - 1w7
-            else => it
-        }
-    }
-    wire rx_sum : Word[8] {
-        it := word(0w1, rxfifo.count) + word(0w1, dt_len)
-    }
-    outgoing rx_room_ok : Bit dependson dat {
-        it := rx_sum <= 64w8
-    }
-
-    reg rx_led_count : Word[23] {
-        initial it <= 0w23
-        it <= if {
-            when rx_valid    => 0x7f_ffffw23
-            when it != 0w23  => it - 1w23
-            else => it
-        }
-    }
-    reg tx_led_count : Word[23] {
-        initial it <= 0w23
-        it <= if {
-            when tx_push     => 0x7f_ffffw23
-            when it != 0w23  => it - 1w23
-            else => it
-        }
-    }
-    outgoing rxing : Bit {
-        it := rx_led_count != 0w23
-    }
-    outgoing txing : Bit {
-        it := tx_led_count != 0w23
     }
 }
 
 //> `UsbUart` is the composition root of the USB device, tying the PHY,
-//> packet engines, token router, arbiter, and the ep0/serial endpoints to the
-//> byte pipes; it also arbitrates the shared tx byte source (descriptor ROM
+//> packet engines, data arbiter, tx arbiter, and the ep0/serial endpoints to
+//> the byte pipes; it also arbitrates the shared tx byte source (descriptor ROM
 //> vs. snapshot RAM) and re-arms data toggles on SET_CONFIGURATION per
 //> USB 2.0 §9.1.1.5.
 mod UsbUart {
@@ -1618,70 +246,70 @@ mod UsbUart {
         txpacket.tx :=: it.tx
     }
 
-    mod txpacket of TxPacket {
+    mod txpacket of tx::TxPacket {
         it.clock    := clock
         it.reset    := reset
         it.tx_start   := arbiter.tx_start
         it.fetch.data := tx_byte
     }
 
-    mod rxpkt of RxPacket {
+    mod rxpacket of rx::RxPacketCore {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
         usbphy.rx :=: it.rx
         it.dt_rd_addr := bytestream.push_i[6..0]
-        unused it.tok_rec
-
-        unused it.hs_pid
+        it.dev_addr   := ep0.dev_addr
     }
 
     mod ep0 of endpoint::Ep0 {
-        it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := usbphy.bus_reset
-        it.tk_setup  := router.ep0_tk_setup_r
-        it.tk_in     := router.ep0_tk_in_r
-        it.tk_out    := router.ep0_tk_out_r
-        it.dt_valid  := router.ep0_dt_valid_r
-        it.dat       := rxpkt.data_rec
-        it.dt_head   := rxpkt.dt_head
-        it.hs_ack    := router.ep0_hs_ack
+        it.clock       := clock
+        it.reset       := reset
+        it.bus_reset   := usbphy.bus_reset
+        it.pkt         := rxpacket.pkt
+        it.dt_valid    := datarbiter.ep0_dt_take
+        it.dt_head     := rxpacket.dt_head
+        it.hs_ack      := datarbiter.hs_to_ep0
+        it.tok_match_r := rxpacket.tok_match_r
+        it.tok_pid_r   := rxpacket.tok_pid_r
+        it.tok_endp_r  := rxpacket.tok_endp_r
+        it.tok_edge_r  := rxpacket.tok_edge_r
     }
 
     mod serial of endpoint::Serial {
-        it.clock     := clock
-        it.reset     := reset
-        it.bus_reset := usbphy.bus_reset
-        it.set_cfg   := cfg_strobe
-        it.tk_in     := router.ser_tk_in_r
-        it.tk_out    := router.ser_tk_out_r
-        it.dt_valid  := router.ser_dt_valid
-        it.dat       := rxpkt.data_rec
-        it.hs_ack    := router.ser_hs_ack
+        it.clock        := clock
+        it.reset        := reset
+        it.bus_reset    := usbphy.bus_reset
+        it.set_cfg      := cfg_strobe
+        it.pkt          := rxpacket.pkt
+        it.dt_valid     := datarbiter.ser_dt_take
+        it.hs_ack       := datarbiter.hs_to_serial
+        it.tok_match_r  := rxpacket.tok_match_r
+        it.tok_pid_r    := rxpacket.tok_pid_r
+        it.tok_endp_r   := rxpacket.tok_endp_r
+        it.tok_edge_r   := rxpacket.tok_edge_r
         it.tx_nonempty  := bytestream.tx_nonempty
         it.txfifo_count := bytestream.tx_count
         it.rx_room      := bytestream.rx_room_ok
         it.tx_room      := bytestream.tx_room
     }
 
-    mod router of UsbTokenRouter {
+    mod datarbiter of UsbDataArbiter {
         it.clock        := clock
         it.reset        := reset
         it.bus_reset    := usbphy.bus_reset
-        it.dev_addr     := ep0.dev_addr
-        it.tk           := rxpkt.tk
-        it.dt           := rxpkt.dt
-        it.hs_valid     := rxpkt.hs_valid
-        it.hs           := rxpkt.hs_rec
-        it.ep0_busy     := ep0.ep0_busy
-        it.ep0_stalling := ep0.ep0_stalling
+        it.pkt          := rxpacket.pkt
+        it.tok_match_r  := rxpacket.tok_match_r
+        it.tok_pid_r    := rxpacket.tok_pid_r
+        it.tok_endp_r   := rxpacket.tok_endp_r
+        it.tok_edge_r   := rxpacket.tok_edge_r
+        it.ep0_dt_want  := ep0.ep0_dt_want
+        it.ser_dt_want  := serial.ser_dt_want
         it.ep0_wait_ack := ep0.ep0_wait_ack
-        it.ser_busy     := serial.ser_busy
         it.ser_ack_wait := serial.ser_ack_wait
     }
 
-    mod arbiter of UsbArbiter {
+    mod arbiter of tx::UsbArbiter {
         it.clock      := clock
         it.reset      := reset
         it.ep0_req    := ep0.resp_req
@@ -1690,12 +318,12 @@ mod UsbUart {
         it.ser_req    := serial.resp_req
         it.ser_pid    := serial.resp_pid
         it.ser_len    := serial.resp_len
-        it.ep2_tk_in  := router.ep2_tk_in_r
-        it.ep2_tk_out := router.ep2_tk_out_r
+        it.ep2_tk_in  := datarbiter.ep2_tk_in
+        it.ep2_tk_out := datarbiter.ep2_tk_out
         it.tx_done    := usbphy.tx.done
     }
 
-    mod loader of UsbSnapshotLoader {
+    mod loader of tx::UsbSnapshotLoader {
         it.clock     := clock
         it.reset     := reset
         it.bus_reset := usbphy.bus_reset
@@ -1706,13 +334,13 @@ mod UsbUart {
         it.rd_addr   := byte_rd_addr
     }
 
-    mod bytestream of UsbByteStream {
+    mod bytestream of mem::UsbByteStream {
         it.clock      := clock
         it.reset      := reset
         it.bus_reset  := usbphy.bus_reset
         it.ser_accept := ser_accept
-        it.dat        := rxpkt.data_rec
-        it.dt_rd_data := rxpkt.dt_rd_data
+        it.pkt        := rxpacket.pkt
+        it.dt_rd_data := rxpacket.dt_rd_data
         it.tx_pop     := loader.load_run
         rx :=: it.rx
         tx :=: it.tx
@@ -1761,13 +389,13 @@ mod UsbUart {
         initial it <= 0w8
         it <= rom_base_r + word(0w1, byte_rd_addr)
     }
-    mod descrom of DescRom {
+    mod descrom of mem::DescRom {
         it.clock := clock
         it.ra := rom_addr_r
     }
     wire tx_byte : Word[8] {
         it := if {
-            when arbiter.tx_owner == 2w2 => loader.snap_rd
+            when arbiter.tx_owner == #Serial => loader.snap_rd
             when ep0.resp_sel == 6w3 => 0w8
             else => descrom.rd
         }

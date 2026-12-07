@@ -1,0 +1,338 @@
+import usb
+// USB storage and the bulk endpoint's data plane, split out of
+// src/usb.vir: the two byte FIFOs (TxFifo / RxFifo), the snapshot RAM
+// the loader freezes responses into, the descriptor ROM and
+// UsbByteStream (packet-level <-> byte-pipe adaptation).
+
+//> `TxFifo` decouples byte producers from the bit-serial USB transmitter,
+//> absorbing bursts so transmit pacing is never limited by the producer;
+//> its small size reflects that the consumer drains at a predictable rate.
+mod TxFifo {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming wr_en : Bit
+    incoming wr_data : Word[8]
+    incoming rd_en : Bit
+    outgoing rd_data : Word[8] {
+        it := mem[dyn rd_ptr]
+    }
+    outgoing count : Word[7] {
+        it := cnt
+    }
+    outgoing full : Bit {
+        it := cnt == 16w7
+    }
+    outgoing empty : Bit {
+        it := cnt == 0w7
+    }
+
+    reg wr_ptr : Word[4] {
+        initial it <= 0w4
+        it <= if {
+            when reset => 0w4
+            when wr_en => it + 1w4
+            else       => it
+        }
+    }
+
+    reg rd_ptr : Word[4] {
+        initial it <= 0w4
+        it <= if {
+            when reset => 0w4
+            when rd_en => it + 1w4
+            else       => it
+        }
+    }
+
+    reg cnt : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset           => 0w7
+            when wr_en && !rd_en => it + 1w7
+            when rd_en && !wr_en => it - 1w7
+            else                 => it
+        }
+    }
+
+    memory mem[16] : Word[8] {
+        if {
+            when wr_en {
+                it[dyn wr_ptr] <= wr_data
+            }
+        }
+    }
+}
+
+//> `RxFifo` absorbs a full received packet burst from the fixed-rate USB
+//> side so the slower byte-stream consumer can drain at its own pace;
+//> its depth matches one maximum-size packet, letting producers back off
+//> on full rather than dropping bytes.
+mod RxFifo {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming wr_en : Bit
+    incoming wr_data : Word[8]
+    incoming rd_en : Bit
+    outgoing reg rd_data : Word[8] {
+        it <= mem[dyn rd_ptr]
+    }
+    outgoing count : Word[7] {
+        it := cnt
+    }
+    outgoing full : Bit {
+        it := cnt == 64w7
+    }
+    outgoing empty : Bit {
+        it := cnt == 0w7
+    }
+
+    reg wr_ptr : Word[6] {
+        initial it <= 0w6
+        it <= if {
+            when reset => 0w6
+            when wr_en => it + 1w6
+            else       => it
+        }
+    }
+
+    reg rd_ptr : Word[6] {
+        initial it <= 0w6
+        it <= if {
+            when reset => 0w6
+            when rd_en => it + 1w6
+            else       => it
+        }
+    }
+
+    reg cnt : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset           => 0w7
+            when wr_en && !rd_en => it + 1w7
+            when rd_en && !wr_en => it - 1w7
+            else                 => it
+        }
+    }
+
+    memory mem[64] : Word[8] {
+        if {
+            when wr_en {
+                it[dyn wr_ptr] <= wr_data
+            }
+        }
+    }
+}
+
+//> `DescRom` holds the immutable USB descriptor image (built from an
+//> external file at synthesis time) as a byte-addressed lookup, letting
+//> enumeration requests be served from a constant table instead of
+//> runtime logic.
+pub mod DescRom {
+    incoming clock : Clock
+    incoming ra : Word[8]
+    outgoing reg rd : Word[8] {
+        it <= mem[dyn ra]
+    }
+
+    @image("mem/desc_rom.bin")
+    memory mem[256] : Word[8]
+}
+
+//> `UsbByteStream` is the bulk endpoint's data plane: it adapts packet-level
+//> transfers to simple byte pipes by bursting whole received payloads into a
+//> FIFO only when 64 bytes of room exist (so a packet never straddles the
+//> buffer), backpressuring the host accordingly, and queueing outgoing bytes
+//> for the loader to snapshot.
+pub mod UsbByteStream {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming bus_reset : Bit
+    incoming ser_accept : Bit
+    incoming pkt : Valid[usb::RxPacketInfo]
+    incoming dt_rd_data : Word[8]
+
+    //> The data record decoded from the broadcast lane (defaults read
+    //> nowhere: the accept path is gated by the arbiter's dt grant).
+    wire dt     : usb::DataRec {
+        it := match pkt {
+            with @Valid(@Data(d)) => d
+            else => ${
+                pid=#Data0,
+                len=0w7,
+                crc_ok=false,
+            }
+        }
+    }
+    wire dt_len : Word[7] {
+        it := dt->len
+    }
+    incoming tx_pop : Bit
+
+    client socket rx of Pipe[Word[8]]
+    server socket tx of Pipe[Word[8]]
+
+    mod rxfifo of RxFifo {
+        it.clock   := clock
+        it.reset   := reset || bus_reset
+        it.wr_en   := rx_push_run_d
+        it.wr_data := dt_rd_data
+        it.rd_en   := rx_pop_d
+    }
+    mod txfifo of TxFifo {
+        it.clock   := clock
+        it.reset   := reset || bus_reset
+        it.wr_en   := txfifo_wr_d
+        it.wr_data := tx_byte_d
+        it.rd_en   := tx_pop
+    }
+
+    reg tx_ready : Bit {
+        initial it <= false
+        it <= !txfifo.full
+        tx.ready := it
+    }
+
+    wire tx_push : Bit {
+        it := match tx.data {
+            with @Valid(?) => true
+            with @Invalid()       => false
+        }
+    }
+    wire tx_byte : Word[8] {
+        it := match tx.data {
+            with @Valid(b) => b
+            with @Invalid() => 0w8
+        }
+    }
+    reg txfifo_wr_d : Bit {
+        initial it <= false
+        it <= tx_push && !txfifo.full
+    }
+    reg tx_byte_d : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when tx_push => tx_byte
+            else         => it
+        }
+    }
+    outgoing tx_head : Word[8] {
+        it := txfifo.rd_data
+    }
+    reg tx_nonempty_r    : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => !txfifo.empty
+        }
+    }
+    outgoing tx_nonempty : Bit {
+        it := tx_nonempty_r
+    }
+    outgoing tx_count : Word[7] {
+        it := txfifo.count
+    }
+    outgoing tx_room : Word[7] {
+        it := 16w7 - txfifo.count
+    }
+
+    reg rx_pop_d : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => !rxfifo.empty && !(rxfifo.count == 1w7 && it)
+            && (txfifo.count < 13w7) && rx.ready
+        }
+    }
+    reg rx_valid_r : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => rx_pop_d
+        }
+    }
+    reg rx_data : Word[8] {
+        initial it <= 0w8
+        it <= if {
+            when reset || bus_reset => it
+            else => rxfifo.rd_data
+        }
+    }
+    reg rx_valid : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => rx_valid_r
+        }
+    }
+    wire rx_payload : Valid[Word[8]] {
+        it      := if {
+            when rx_valid => @Valid(rx_data)
+            else          => @Invalid()
+        }
+    }
+    rx.data := rx_payload
+
+    reg rx_push_run   : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            when ser_accept => (dt_len != 0w7) && !rxfifo.full
+            when it         => any(push_rem[7..1])
+            else => it
+        }
+    }
+    reg rx_push_run_d : Bit {
+        initial it <= false
+        it <= if {
+            when reset || bus_reset => false
+            else => rx_push_run
+        }
+    }
+    outgoing reg push_i : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset || bus_reset => 0w7
+            when ser_accept => 0w7
+            when rx_push_run => it + 1w7
+            else => it
+        }
+    }
+    reg push_rem        : Word[7] {
+        initial it <= 0w7
+        it <= if {
+            when reset || bus_reset => 0w7
+            when ser_accept => dt_len
+            when rx_push_run => it - 1w7
+            else => it
+        }
+    }
+    wire rx_sum : Word[8] {
+        it := word(0w1, rxfifo.count) + word(0w1, dt_len)
+    }
+    outgoing rx_room_ok : Bit dependson pkt {
+        it := rx_sum <= 64w8
+    }
+
+    reg rx_led_count : Word[23] {
+        initial it <= 0w23
+        it <= if {
+            when rx_valid    => 0x7f_ffffw23
+            when it != 0w23  => it - 1w23
+            else => it
+        }
+    }
+    reg tx_led_count : Word[23] {
+        initial it <= 0w23
+        it <= if {
+            when tx_push     => 0x7f_ffffw23
+            when it != 0w23  => it - 1w23
+            else => it
+        }
+    }
+    outgoing rxing : Bit {
+        it := rx_led_count != 0w23
+    }
+    outgoing txing : Bit {
+        it := tx_led_count != 0w23
+    }
+}
