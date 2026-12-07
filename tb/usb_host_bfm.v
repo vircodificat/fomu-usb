@@ -58,7 +58,10 @@ module usb_host_bfm(
     reg         cap_is_data;         // 1: data packet, 0: handshake
     reg  [6:0]  cap_len;            // payload bytes (CRC excluded)
     reg         cap_crc_ok;
-    reg  [7:0]  cap_bytes [0:63];
+    // 66 entries: payload(64) + crc16(2) -- the receiver latches the CRC
+    // bytes too (bycnt 64/65); a 67th byte sets rx_bad.  (A [0:63] array
+    // made Verilator wrap the two CRC-byte writes onto entries 0/1.)
+    reg  [7:0]  cap_bytes [0:65];
 
     reg         host_fail = 1'b0;
     reg [1023:0] host_msg;
@@ -91,9 +94,9 @@ module usb_host_bfm(
         begin
             r = 5'h1F;
             for (i = 0; i < 7; i = i + 1)
-                r = crc5_step(r, (addr >> i) & 1'b1);
+                r = crc5_step(r, addr[i]);
             for (i = 0; i < 4; i = i + 1)
-                r = crc5_step(r, (ep >> i) & 1'b1);
+                r = crc5_step(r, ep[i]);
             crc5_token = {~r[0], ~r[1], ~r[2], ~r[3], ~r[4]};
         end
     endfunction
@@ -242,7 +245,7 @@ module usb_host_bfm(
 
     task host_sof(input [10:0] frame);
         reg [4:0] c5;
-        reg [15:0] r;
+        reg [4:0] r;
         integer i;
     begin
         wait_idle;
@@ -250,10 +253,10 @@ module usb_host_bfm(
         send_pid(PID_SOF);
         r = 5'h1F;
         for (i = 0; i < 11; i = i + 1)
-            r = crc5_step(r, (frame >> i) & 1'b1);
+            r = crc5_step(r, frame[i]);
         c5 = {~r[0], ~r[1], ~r[2], ~r[3], ~r[4]};
         for (i = 0; i < 11; i = i + 1)
-            stuffed_send((frame >> i) & 1'b1);
+            stuffed_send(frame[i]);
         for (i = 0; i < 5; i = i + 1)
             stuffed_send(c5[i]);
         send_eop;
@@ -271,8 +274,8 @@ module usb_host_bfm(
         for (i = 0; i < host_data_len; i = i + 1) begin
             b = host_data_bytes[i];
             for (j = 0; j < 8; j = j + 1) begin
-                stuffed_send((b >> j) & 1'b1);
-                crc16_state = crc16_step(crc16_state, (b >> j) & 1'b1);
+                stuffed_send(b[j]);
+                crc16_state = crc16_step(crc16_state, b[j]);
             end
         end
         b = {~crc16_state[8],  ~crc16_state[9],
@@ -280,13 +283,13 @@ module usb_host_bfm(
              ~crc16_state[12], ~crc16_state[13],
              ~crc16_state[14], ~crc16_state[15]};   // wire lo byte
         for (j = 0; j < 8; j = j + 1)
-            stuffed_send((b >> j) & 1'b1);
+            stuffed_send(b[j]);
         b = {~crc16_state[0],  ~crc16_state[1],
              ~crc16_state[2],  ~crc16_state[3],
              ~crc16_state[4],  ~crc16_state[5],
              ~crc16_state[6],  ~crc16_state[7]};    // wire hi byte
         for (j = 0; j < 8; j = j + 1)
-            stuffed_send((b >> j) & 1'b1);
+            stuffed_send(b[j]);
         send_eop;
     end
     endtask
@@ -308,8 +311,8 @@ module usb_host_bfm(
         for (i = 0; i < host_data_len; i = i + 1) begin
             b = host_data_bytes[i];
             for (j = 0; j < 8; j = j + 1) begin
-                stuffed_send((b >> j) & 1'b1);
-                crc16_state = crc16_step(crc16_state, (b >> j) & 1'b1);
+                stuffed_send(b[j]);
+                crc16_state = crc16_step(crc16_state, b[j]);
             end
         end
         lo = {~crc16_state[8],  ~crc16_state[9],
@@ -321,9 +324,9 @@ module usb_host_bfm(
               ~crc16_state[4],  ~crc16_state[5],
               ~crc16_state[6],  ~crc16_state[7]} ^ 8'h01; // corrupt
         for (j = 0; j < 8; j = j + 1)
-            stuffed_send((lo >> j) & 1'b1);
+            stuffed_send(lo[j]);
         for (j = 0; j < 8; j = j + 1)
-            stuffed_send((hi >> j) & 1'b1);
+            stuffed_send(hi[j]);
         send_eop;
     end
     endtask
@@ -460,10 +463,15 @@ module usb_host_bfm(
     // ------------------------------------------------------------------
     // expect tasks: wait for a captured packet with a timeout
     // ------------------------------------------------------------------
+    // (no 'disable' early loop exits: Verilator doesn't support them in
+    // tasks; plain while loops with a done flag instead)
     task host_expect_handshake(input [3:0] pid, input integer timeout);
         integer t;
+        reg done;
     begin
-        for (t = 0; t < timeout; t = t + 1) begin
+        done = 1'b0;
+        t = 0;
+        while ((t < timeout) && !done) begin
             @(posedge clk);
             if (cap_valid) begin
                 if (cap_is_data) begin
@@ -477,19 +485,25 @@ module usb_host_bfm(
                 end else begin
                     $display("BFM: handshake %h ok", pid);
                 end
-                disable host_expect_handshake;
+                done = 1'b1;
             end
+            t = t + 1;
         end
-        host_fail = 1'b1;
-        host_msg = "timeout waiting for handshake";
-        $display("BFM: timeout waiting for handshake %h", pid);
+        if (!done) begin
+            host_fail = 1'b1;
+            host_msg = "timeout waiting for handshake";
+            $display("BFM: timeout waiting for handshake %h", pid);
+        end
     end
     endtask
 
     task host_expect_data(input [3:0] pid, input integer timeout);
         integer t;
+        reg done;
     begin
-        for (t = 0; t < timeout; t = t + 1) begin
+        done = 1'b0;
+        t = 0;
+        while ((t < timeout) && !done) begin
             @(posedge clk);
             if (cap_valid) begin
                 if (!cap_is_data) begin
@@ -506,12 +520,15 @@ module usb_host_bfm(
                 end else begin
                     $display("BFM: data %h len=%0d crc ok", pid, cap_len);
                 end
-                disable host_expect_data;
+                done = 1'b1;
             end
+            t = t + 1;
         end
-        host_fail = 1'b1;
-        host_msg = "timeout waiting for data";
-        $display("BFM: timeout waiting for data pid=%h", pid);
+        if (!done) begin
+            host_fail = 1'b1;
+            host_msg = "timeout waiting for data";
+            $display("BFM: timeout waiting for data pid=%h", pid);
+        end
     end
     endtask
 

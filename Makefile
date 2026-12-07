@@ -6,11 +6,16 @@
 # hardware bring-up is the operator's call — nothing here runs it.
 
 VIR      := $(HOME)/.local/virdant/bin/vir
-IVERILOG := iverilog
-VVP      := vvp
+VERILATOR := verilator
 YOSYS    := yosys
 NEXTPNR  := nextpnr-ice40
 PANDOC   := pandoc
+
+# Verilator flags: --binary compiles TB + DUT into one executable,
+# --timing enables the event-driven TB constructs (# delays, @, wait).
+# -Wno-fatal: the TBs are Verilog-2005 width idioms iverilog tolerated;
+# keep them as warnings so they don't abort the build.
+VFLAGS   := --binary --timing -Wno-fatal -CFLAGS -O2
 
 # Wiki sources and rendered output (see `make html`).
 WIKI_SRC := $(wildcard wiki/*.md)
@@ -103,21 +108,24 @@ test: build test-crc test-usb-phy test-usb-serial
 # instantiates the uart::UartSender/UartReceiver mods, which only land
 # in build/uart.sv).
 test-crc: tools
-	$(IVERILOG) -g2012 -gspecify -o build/tb_crc.vvp $(SB_RAM_SIM) \
+	$(VERILATOR) $(VFLAGS) --top-module tb_crc -o tb_crc_ver \
+	    --Mdir build/obj_verilator_crc $(SB_RAM_SIM) \
 	    $(USB_BUILD_CORE) tb/tb_crc.v
-	$(VVP) build/tb_crc.vvp
+	build/obj_verilator_crc/tb_crc_ver
 
 test-usb-phy: tools
-	$(IVERILOG) -g2012 -gspecify -o build/tb_usb_phy.vvp \
+	$(VERILATOR) $(VFLAGS) --top-module tb_usb_phy -o tb_usb_phy_ver \
+	    --Mdir build/obj_verilator_phy \
 	    $(SB_RAM_SIM) $(USB_BUILD_CORE) tb/usb_host_bfm.v tb/tb_usb_phy.v
-	$(VVP) build/tb_usb_phy.vvp
+	build/obj_verilator_phy/tb_usb_phy_ver
 
 test-usb-serial: tools
-	$(IVERILOG) -g2012 -gspecify -o build/tb_usb_serial.vvp \
+	$(VERILATOR) $(VFLAGS) --top-module tb_usb_serial -o tb_usb_serial_ver \
+	    --Mdir build/obj_verilator_serial \
 	    $(EXT_SRVS) $(USB_BUILD) \
 	    tb/sb_io_sim.v tb/sb_ram_sim.v tb/usb_host_bfm.v \
 	    tb/tb_usb_serial.v
-	$(VVP) build/tb_usb_serial.vvp
+	build/obj_verilator_serial/tb_usb_serial_ver
 
 ## synth — yosys synth_ice40 + nextpnr UP5K at 48 MHz on the same design
 ## `vir upload` would flash: the platform wrapper (build/top.sv) + the SB_IO
@@ -134,11 +142,12 @@ synth: build tools
 
 ## tools — verify the toolchain is present before using it.
 tools:
-	@command -v $(IVERILOG) >/dev/null || { echo 'FAIL: iverilog not on PATH'; exit 1; }
+	@command -v $(VERILATOR) >/dev/null || { echo 'FAIL: verilator not on PATH'; exit 1; }
 	@command -v $(YOSYS)    >/dev/null || { echo 'FAIL: yosys not on PATH'; exit 1; }
 	@command -v $(NEXTPNR)  >/dev/null || { echo 'FAIL: nextpnr-ice40 not on PATH'; exit 1; }
 	@test -x $(VIR) || { echo 'FAIL: vir not at $(VIR)'; exit 1; }
 
 clean:
-	rm -f build/*.vvp build/top.json build/top.asc build/*.log
+	rm -f build/top.json build/top.asc build/*.log
+	rm -rf build/obj_verilator_*
 	rm -rf build/html

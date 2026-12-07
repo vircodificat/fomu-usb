@@ -32,24 +32,26 @@ module tb_crc;
     integer k;
 
     // drive one serial bit (wire order) and return the LFSR output
+    // (blocking assignments: these tasks run in the initial block, and
+    // the simulator warns on non-blocking assigns there)
     task send_bit(input b);
     begin
         @(negedge clk);
-        adv <= 1'b1;
-        din <= b;
+        adv = 1'b1;
+        din = b;
         @(negedge clk);
-        adv <= 1'b0;
+        adv = 1'b0;
     end
     endtask
 
     task seed;
     begin
         @(negedge clk);
-        rst <= 1'b1;
-        adv <= 1'b0;
-        din <= 1'b0;
+        rst = 1'b1;
+        adv = 1'b0;
+        din = 1'b0;
         @(negedge clk);
-        rst <= 1'b0;
+        rst = 1'b0;
     end
     endtask
 
@@ -59,7 +61,7 @@ module tb_crc;
     begin
         for (i = 0; i < n; i = i + 1)
             for (j = 0; j < 8; j = j + 1)
-                send_bit((tmp[i] >> j) & 1'b1);
+                send_bit(tmp[i][j]);
     end
     endtask
 
@@ -73,9 +75,9 @@ module tb_crc;
     begin
         seed;
         for (i = 0; i < 7; i = i + 1)
-            send_bit((addr >> i) & 1'b1);
+            send_bit(addr[i]);
         for (i = 0; i < 4; i = i + 1)
-            send_bit((ep >> i) & 1'b1);
+            send_bit(ep[i]);
         // wire emission: complement + bit-reverse
         if ({~crc5[0], ~crc5[1], ~crc5[2], ~crc5[3], ~crc5[4]} !== expect_crc)
         begin
@@ -101,9 +103,9 @@ module tb_crc;
     begin
         seed;
         for (i = 0; i < 7; i = i + 1)
-            send_bit((addr >> i) & 1'b1);
+            send_bit(addr[i]);
         for (i = 0; i < 4; i = i + 1)
-            send_bit((ep >> i) & 1'b1);
+            send_bit(ep[i]);
         // snapshot the wire bits from the generator state after addr+ep
         for (i = 0; i < 5; i = i + 1)
             wire_crc[i] = ~crc5[4 - i];

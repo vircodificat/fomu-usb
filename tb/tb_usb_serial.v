@@ -123,7 +123,7 @@ module tb_usb_serial;
     begin
         for (i = 0; i < host.cap_len; i = i + 1)
             got[got_n + i] = host.cap_bytes[i];
-        got_n = got_n + host.cap_len;
+        got_n = got_n + {25'd0, host.cap_len};
     end
     endtask
 
@@ -136,17 +136,23 @@ module tb_usb_serial;
     endtask
 
     // wait for a BFM capture with a long timeout, capturing into got[]
+    // (no 'disable' early loop exits: Verilator doesn't support them in
+    // tasks; plain while loops with a done flag instead)
     task wait_and_collect(input integer timeout, output ok);
         integer t;
+        reg done;
     begin
         ok = 0;
-        for (t = 0; t < timeout; t = t + 1) begin
+        done = 1'b0;
+        t = 0;
+        while ((t < timeout) && !done) begin
             @(posedge clk);
             if (host.cap_valid === 1'b1) begin
                 collect_cap;
                 ok = 1;
-                disable wait_and_collect;
+                done = 1'b1;
             end
+            t = t + 1;
         end
     end
     endtask
@@ -154,9 +160,12 @@ module tb_usb_serial;
     // expect a specific handshake pid (or fail on a different one)
     task wait_hs(input [3:0] pid, input integer timeout, output ok);
         integer t;
+        reg done;
     begin
         ok = 0;
-        for (t = 0; t < timeout; t = t + 1) begin
+        done = 1'b0;
+        t = 0;
+        while ((t < timeout) && !done) begin
             @(posedge clk);
             if (host.cap_valid === 1'b1) begin
                 if (host.cap_pid !== pid) begin
@@ -165,8 +174,9 @@ module tb_usb_serial;
                              pid, host.cap_pid);
                 end
                 ok = 1;
-                disable wait_hs;
+                done = 1'b1;
             end
+            t = t + 1;
         end
     end
     endtask
@@ -200,7 +210,7 @@ module tb_usb_serial;
     task ctrl_read(input [6:0] addr, input integer n);
         integer collected;
         reg tog;
-        reg [7:0] lpid;
+        reg [3:0] lpid;
     begin
         got_n = 0;
         ctrl_setup(addr);
@@ -226,7 +236,7 @@ module tb_usb_serial;
                     errors = errors + 1;
                     $display("FAIL: ctrl_read: bad CRC");
                 end
-                collected = collected + host.cap_len;
+                collected = collected + {25'd0, host.cap_len};
                 host.host_send_ack;
                 tog = ~tog;
             end
@@ -249,7 +259,7 @@ module tb_usb_serial;
     task ctrl_write(input [6:0] addr, input integer n);
         integer i;
         reg tog;
-        reg [7:0] lpid;
+        reg [3:0] lpid;
     begin
         ctrl_setup(addr);
         tog = 1'b1;                   // host data stage starts DATA1
@@ -316,7 +326,7 @@ module tb_usb_serial;
     // try a bulk OUT: returns 1 if ACKed, 0 if NAKed (retry later)
     task bulk_out_try(input [6:0] addr, input integer n, output acked);
         integer i;
-        reg [7:0] lpid;
+        reg [3:0] lpid;
     begin
         acked = 0;
         for (i = 0; i < n; i = i + 1)
@@ -346,7 +356,7 @@ module tb_usb_serial;
 
     // poll IN once: 1 = data captured (host ACKs it), 0 = NAKed (empty)
     task bulk_in_try(input [6:0] addr, output got_data);
-        reg [7:0] lpid;
+        reg [3:0] lpid;
     begin
         got_data = 0;
         send_sof;
@@ -408,6 +418,8 @@ module tb_usb_serial;
     reg [7:0] payload [0:63]; // control write payload
     reg [7:0] out_buf [0:63]; // bulk OUT payload
     reg ok;
+    reg [7:0] expb;      // 8-bit expected-value temp for byte checks
+    reg [7:0] b8;        // 8-bit running counter for pattern fills
 
     integer i, j, pkt;
 
@@ -515,10 +527,14 @@ module tb_usb_serial;
         out_tog = 1'b0;
         in_tog  = 1'b0;
         got_n = 0;                    // one accumulator for the whole phase
+        b8 = 8'h00;
         for (pkt = 0; pkt < 8; pkt = pkt + 1) begin
-            // build this packet's bytes
-            for (i = 0; i < 64; i = i + 1)
-                out_buf[i] = (pkt * 64 + i) & 8'hFF;
+            // build this packet's bytes (byte index mod 256, i.e. the
+            // same sequence (pkt*64+i) & 8'hFF used to produce)
+            for (i = 0; i < 64; i = i + 1) begin
+                out_buf[i] = b8;
+                b8 = b8 + 8'd1;
+            end
             // send with NAK-retry: if the device NAKs, drain the echo
             // (like a real host driver) and retry the same packet
             begin
@@ -541,13 +557,15 @@ module tb_usb_serial;
         check(got_n === 512, "S4: echoed byte count");
         check(rxing === 1'b1, "S4: usb rxing indicator high");
         check(txing === 1'b1, "S4: usb txing indicator high");
+        expb = 8'h00;
         for (i = 0; i < 512; i = i + 1)
-            if (got[i] !== (i & 8'hFF)) begin
+            if (got[i] !== expb) begin
                 errors = errors + 1;
                 $display("FAIL: S4: echo[%0d] = %h expected %h",
-                         i, got[i], i & 8'hFF);
+                         i, got[i], expb);
                 i = 512;   // stop reporting
-            end
+            end else
+                expb = expb + 8'd1;
 
         // ---------------------------------------------------------------
         // 5. CDC control traffic.  SET_LINE_CODING / GET_LINE_CODING are
@@ -600,20 +618,24 @@ module tb_usb_serial;
             reg [7:0] expb;
             integer k;
             got_n = 0;
-            for (k = 0; k < 8; k = k + 1)
-                out_buf[k] = 8'h40 + k;
+            expb = 8'h40;
+            for (k = 0; k < 8; k = k + 1) begin
+                out_buf[k] = expb;
+                expb = expb + 8'd1;
+            end
             bulk_out_try(7'd42, 8, acked);
             check(acked, "S5b: bulk OUT ACKed while EP0 stalled");
             drain_in(7'd42, 8);
             check(got_n === 8, "S5b: echoed 8 bytes while EP0 stalled");
+            expb = 8'h40;
             for (k = 0; k < 8; k = k + 1) begin
-                expb = 8'h40 + k;
                 if (got[k] !== expb) begin
                     errors = errors + 1;
                     $display("FAIL: S5b: echo[%0d] = %h expected %h",
                              k, got[k], expb);
                     k = 8;
                 end
+                expb = expb + 8'd1;
             end
         end
 
@@ -634,6 +656,7 @@ module tb_usb_serial;
         begin : s6_keystrokes
             reg acked;
             reg d;
+            reg [7:0] expb;
             integer k;
             integer polls;
             integer base;
@@ -641,8 +664,9 @@ module tb_usb_serial;
             // outside bus_reset); resetting them here would desync the
             // host from the device's data-toggle phase.
             base = got_n;
+            expb = 8'h61;
             for (k = 0; k < 8; k = k + 1) begin
-                out_buf[0] = 8'h61 + k;   // 'a'..'h'
+                out_buf[0] = expb;   // 'a'..'h'
                 bulk_out_try(7'd42, 1, acked);
                 check(acked, "S6: keystroke OUT accepted");
                 // poll IN until this byte comes back; the early polls
@@ -656,12 +680,13 @@ module tb_usb_serial;
                     errors = errors + 1;
                     $display("FAIL: S6: keystroke %0d never echoed (%0d polls)",
                              k, polls);
-                end else if (got[base + k] !== (8'h61 + k)) begin
+                end else if (got[base + k] !== expb) begin
                     errors = errors + 1;
                     $display("FAIL: S6: keystroke %0d echoed %h expected %h",
-                             k, got[base + k], 8'h61 + k);
+                             k, got[base + k], expb);
                 end
                 host.host_idle(20000);   // ~0.4 ms human-type gap
+                expb = expb + 8'd1;
             end
             check((got_n - base) === 8, "S6: all 8 keystrokes echoed");
         end
@@ -692,8 +717,11 @@ module tb_usb_serial;
         out_tog = 1'b0;
         in_tog  = 1'b0;
         got_n = 0;
-        for (i = 0; i < 32; i = i + 1)
-            out_buf[i] = 8'hA0 + i;
+        expb = 8'ha0;
+        for (i = 0; i < 32; i = i + 1) begin
+            out_buf[i] = expb;
+            expb = expb + 8'd1;
+        end
         begin
             integer tries;
             reg acked;
@@ -708,8 +736,11 @@ module tb_usb_serial;
         end
         drain_in(7'd7, 32 - got_n);
         check(got_n === 32, "S7: echo count after reset");
-        for (i = 0; i < 32; i = i + 1)
-            check(got[i] === (8'hA0 + i), "S7: echo byte");
+        expb = 8'ha0;
+        for (i = 0; i < 32; i = i + 1) begin
+            check(got[i] === expb, "S7: echo byte");
+            expb = expb + 8'd1;
+        end
 
         // ---------------------------------------------------------------
         // summary
@@ -725,13 +756,15 @@ module tb_usb_serial;
     // Instrumentation: monitor the core's RX packet CRC and length
     // --------------------------------------------------------------
     always @(posedge clk) begin
-        // The data record is the pulsed Valid[DataRec] now (packed:
-        // tag[1:0], pid[5:2], len[12:6], crc_ok[13] -- same layout
-        // tb_usb_phy.v decodes); the old flat dt_* wires are gone.
-        if (dut.core.rxpkt.dt[1:0] == 2'b10) begin
+        // The data record lives on the Valid[usb::RxPacketInfo] lane
+        // (rxpacket.pkt, level not pulsed; union variants pack from the
+        // MSB: data variant = pid[8:5], len[15:9], crc_ok[16] -- same
+        // layout tb_usb_phy.v decodes); the old flat dt_* wires are gone.
+        if (dut.core.rxpacket.pkt[1:0] == 2'b10
+            && dut.core.rxpacket.pkt[4:2] == 3'b010) begin
             $display("[%0t] RX pkt: dt_len=%0d dt_crc_ok=%b",
-                     $time, dut.core.rxpkt.dt[12:6],
-                     dut.core.rxpkt.dt[13]);
+                     $time, dut.core.rxpacket.pkt[15:9],
+                     dut.core.rxpacket.pkt[16]);
         end
     end
 
