@@ -1,4 +1,4 @@
-import usb
+import usb_types
 // USB storage and the bulk endpoint's data plane: the two byte FIFOs
 // (TxFifo / RxFifo), the descriptor ROM and UsbByteStream
 // (packet-level <-> byte-pipe adaptation).  The other two RAMs live
@@ -149,12 +149,12 @@ pub mod UsbByteStream {
     incoming reset : Bit
     incoming bus_reset : Bit
     incoming ser_accept : Bit
-    incoming pkt : Valid[usb::RxPacketInfo]
+    incoming pkt : Valid[usb_types::RxPacketInfo]
     incoming dt_rd_data : Word[8]
 
     //> The data record decoded from the broadcast lane (defaults read
     //> nowhere: the accept path is gated by the arbiter's dt grant).
-    wire dt     : usb::DataRec {
+    wire dt     : usb_types::DataRec {
         it := match pkt {
             with @Valid(@Data(d)) => d
             else => ${

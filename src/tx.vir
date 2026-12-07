@@ -1,7 +1,7 @@
 import crc
 import ice40
 import phy
-import usb
+import usb_types
 // The USB transmit path: TxPacket (the single serialization engine),
 // UsbArbiter (who owns the packetizer) and UsbSnapshotLoader (freezes
 // the serial endpoint's response for retransmit-safe transmission).
@@ -16,7 +16,7 @@ import usb
 pub mod TxPacket {
     incoming clock : Clock
     incoming reset : Bit
-    incoming tx_start : Valid[usb::TxRec]
+    incoming tx_start : Valid[usb_types::TxRec]
 
     client socket tx of phy::TxBitStream
         where it.start dependson tx_start
@@ -35,7 +35,7 @@ pub mod TxPacket {
         it := tx.done
     }
 
-    client socket fetch of usb::FetchRequest {
+    client socket fetch of usb_types::FetchRequest {
         it.addr := preload_bit[10..3]
     }
 
@@ -45,7 +45,7 @@ pub mod TxPacket {
             with @Invalid()       => false
         }
     }
-    wire tx_pid : usb::Pid {
+    wire tx_pid : usb_types::Pid {
         it := match tx_start {
             with @Valid(rec) => rec->pid
             with @Invalid()  => #Data0
@@ -121,7 +121,7 @@ pub mod TxPacket {
             else => it
         }
     }
-    reg pid_r : usb::Pid {
+    reg pid_r : usb_types::Pid {
         initial it <= #Data0
         it <= if {
             when reset => #Data0
@@ -205,10 +205,10 @@ pub mod UsbArbiter {
     incoming clock : Clock
     incoming reset : Bit
     incoming ep0_req : Bit
-    incoming ep0_pid : usb::Pid
+    incoming ep0_pid : usb_types::Pid
     incoming ep0_len : Word[7]
     incoming ser_req : Bit
-    incoming ser_pid : usb::Pid
+    incoming ser_pid : usb_types::Pid
     incoming ser_len : Word[7]
     incoming ep2_tk_in : Bit
     incoming ep2_tk_out : Bit
@@ -225,7 +225,7 @@ pub mod UsbArbiter {
     wire resp_pend : Bit {
         it := ep0_req || ser_req || ep2_nak_req
     }
-    outgoing reg tx_owner : usb::TxOwner {
+    outgoing reg tx_owner : usb_types::TxOwner {
         initial it <= #None
         it <= if {
             when reset => #None
@@ -238,7 +238,7 @@ pub mod UsbArbiter {
             else => it
         }
     }
-    outgoing tx_start : Valid[usb::TxRec] dependson ep0_req, ep0_pid, ep0_len, ser_req, ser_pid, ser_len {
+    outgoing tx_start : Valid[usb_types::TxRec] dependson ep0_req, ep0_pid, ep0_len, ser_req, ser_pid, ser_len {
         it := if {
             when resp_pend => @Valid(${
                 pid=if {
@@ -292,7 +292,7 @@ pub mod UsbSnapshotLoader {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
-    incoming tx_start : Valid[usb::TxRec]
+    incoming tx_start : Valid[usb_types::TxRec]
     incoming ser_req : Bit
     incoming ser_fresh : Bit
     incoming fifo_head : Word[8]

@@ -1,10 +1,10 @@
 import crc
 import ice40
 import phy
-import usb
+import usb_types
 //> The USB receive path: RxPacketCore (the
 //> decoder FSM; the server of the phy::RxBitStream socket and the
-//> publisher of the one-packet-lifetime usb::RxPacketInfo lane),
+//> publisher of the one-packet-lifetime usb_types::RxPacketInfo lane),
 //> RxClassifier (capture enables + the bad accumulator) and RxRam
 //> (the received-payload buffer).
 enum type RxPktState {
@@ -46,7 +46,7 @@ mod RxRam {
 //> framing FSM, classifies each packet by PID family through RxClassifier,
 //> checks PID complement and CRC5/CRC16, streams data payload straight into
 //> RxRam, and publishes every decoded packet on the one-packet-lifetime
-//> `usb::RxPacketInfo` lane: @Valid from the packet's EOP, cleared at the next
+//> `usb_types::RxPacketInfo` lane: @Valid from the packet's EOP, cleared at the next
 //> SOP.  No strobes anywhere.
 pub mod RxPacketCore {
     incoming clock : Clock
@@ -308,7 +308,7 @@ pub mod RxPacketCore {
 
     //> The token record decoded (defaults read nowhere: every consumer of
     //> the registered facts is gated by tok_match_r / tok_edge_r).
-    wire pkt_tok : usb::TokenRec {
+    wire pkt_tok : usb_types::TokenRec {
         it := match pkt {
             with @Valid(@Token(t)) => t
             else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
@@ -321,13 +321,13 @@ pub mod RxPacketCore {
     //> fires per packet), cleared at the next SOP.  The SOF merge of the
     //> token record's addr/endp/frame reads the lane's own held value
     //> (the previous token-family record).
-    wire held_tok : usb::TokenRec {
+    wire held_tok : usb_types::TokenRec {
         it := match pkt {
             with @Valid(@Token(t)) => t
             else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
         }
     }
-    outgoing reg pkt : Valid[usb::RxPacketInfo] {
+    outgoing reg pkt : Valid[usb_types::RxPacketInfo] {
         initial it <= @Invalid()
         it <= if {
             when reset || bus_reset => @Invalid()
@@ -366,7 +366,7 @@ pub mod RxPacketCore {
         initial it <= false
         it <= tok_valid && pkt_tok->crc_ok && (pkt_tok->addr == dev_addr)
     }
-    outgoing reg tok_pid_r : usb::Pid {
+    outgoing reg tok_pid_r : usb_types::Pid {
         initial it <= #Sof
         it <= pkt_tok->pid
     }

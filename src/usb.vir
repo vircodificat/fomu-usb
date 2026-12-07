@@ -3,24 +3,12 @@ import mem
 import phy
 import rx
 import tx
+import usb_types
 
-pub socket UsbTxRx {
-    outgoing dp_tx         : Bit
-    outgoing dn_tx         : Bit
-    outgoing output_enable : Bit
-
-    incoming dp_rx : Bit
-    incoming dn_rx : Bit
-}
-
-pub socket FetchRequest {
-    outgoing addr : Word[7]
-    incoming data : Word[8]
-}
 pub ext mod UsbPads {
     outgoing usb_dp : Bit
     outgoing usb_dn : Bit
-    server socket usb of UsbTxRx
+    server socket usb of usb_types::UsbTxRx
 }
 
 //> `PowerOnReset` gates the rest of the design off until the FPGA fabric and
@@ -45,78 +33,6 @@ pub mod PowerOnReset {
     }
 }
 
-//> `TokenRec` bundles the result of decoding one token packet (SOF or
-//> SETUP/IN/OUT-style token), letting a single Valid-strobed record carry
-//> either a frame number or a device/endpoint target plus its CRC verdict.
-pub struct type TokenRec {
-    pid    : Pid
-    crc_ok : Bit
-    addr   : Word[7]
-    endp   : Word[4]
-    frame  : Word[11]
-}
-
-//> `DataRec` summarizes a received data packet so downstream consumers can
-//> validate and size transfers without re-parsing the PID, trusting the
-//> hardware CRC check already recorded in `crc_ok`.
-pub struct type DataRec {
-    pid    : Pid
-    len    : Word[7]
-    crc_ok : Bit
-}
-
-//> `HsRec` is deliberately minimal because a handshake packet (ACK/NAK/
-//> STALL/NYET) carries no payload beyond its PID, keeping the flow-control
-//> channel a lightweight, always-valid single-word signal.
-pub struct type HsRec {
-    pid : Pid
-}
-
-//> `RxPacketInfo` is the ONE decoded-packet lane of the receive path: a
-//> packet is a token, a data packet, or a handshake -- exactly one PID
-//> family, so the three record variants never collide.  Lifetime: the
-//> lane is @Valid from the packet's EOP and cleared at the next SOP (a
-//> one-packet-lifetime level; no strobes anywhere).
-pub union type RxPacketInfo {
-    Token(t : TokenRec)
-    Data(d : DataRec)
-    Handshake(h : HsRec)
-}
-
-
-//> The USB 2.0 §8.3.1 Table 8-1 PID nibbles, as received/transmitted
-//> (the low nibble of the on-wire PID byte, e.g. IN = 0x69 -> 0x9;
-//> the high nibble is the PID's complement check, never carried here).
-pub enum type Pid {
-    Data0 = 0b0011w4
-    Data1 = 0b1011w4
-    Ack   = 0b0010w4
-    Nak   = 0b1010w4
-    Stall = 0b1110w4
-    In    = 0b1001w4
-    Out   = 0b0001w4
-    Setup = 0b1101w4
-    Sof   = 0b0101w4
-    Ping  = 0b0100w4
-}
-
-//>   (USB 2.0 §5.7.3/§5.8.3: FS interrupt/bulk max data payload 64
-//>   bytes per packet)
-pub struct type TxRec {
-    pid : Pid
-    len : Word[7]
-}
-
-//> Who owns the shared packetizer: which responder (EP0 reply, serial
-//> endpoint reply, EP2 NAK) the current or last transmission belongs to.
-pub enum type TxOwner {
-    None   = 0w2
-    Ep0    = 1w2
-    Serial = 2w2
-    Ep2Nak = 3w2
-}
-
-
 //> `UsbDataArbiter` resolves the one shared-resource decision left in the
 //> receive path: who ACCEPTS an incoming DATA packet.  Endpoints claim
 //> their own tokens off the broadcast lane and state their appetite via
@@ -128,14 +44,14 @@ mod UsbDataArbiter {
     incoming clock : Clock
     incoming reset : Bit
     incoming bus_reset : Bit
-    incoming pkt : Valid[RxPacketInfo]
+    incoming pkt : Valid[usb_types::RxPacketInfo]
     incoming ep0_dt_want : Bit
     incoming ser_dt_want : Bit
     incoming ep0_wait_ack : Bit
     incoming ser_ack_wait : Bit
     //> The shared token decode's registered facts (see rx::RxPacketCore).
     incoming tok_match_r : Bit
-    incoming tok_pid_r : Pid
+    incoming tok_pid_r : usb_types::Pid
     incoming tok_endp_r : Word[4]
     incoming tok_edge_r : Bit
 
@@ -224,7 +140,7 @@ mod UsbDataArbiter {
 mod UsbUart {
     incoming clock : Clock
     incoming reset : Bit
-    client socket usb of UsbTxRx
+    client socket usb of usb_types::UsbTxRx
 
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]
@@ -407,7 +323,7 @@ pub mod UsbController {
     incoming clock : Clock
     incoming por_done : Bit
 
-    client socket usb of UsbTxRx
+    client socket usb of usb_types::UsbTxRx
 
     client socket rx of Pipe[Word[8]]
     server socket tx of Pipe[Word[8]]

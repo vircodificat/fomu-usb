@@ -1,0 +1,97 @@
+//! The USB device's shared vocabulary: the PID enum, the decoded-packet
+//! records, the tx response record, and the sockets that cross package
+//! boundaries.  A leaf package: it imports nothing, and every other
+//! USB package imports it.
+
+//> The USB pad pair split into unidirectional wires (the client is the
+//> device core, the server the pad cell).  The tx side drives the bus
+//> only while output_enable is high; dp_rx / dn_rx are the raw,
+//> unsynchronized pad levels.
+pub socket UsbTxRx {
+    outgoing dp_tx         : Bit
+    outgoing dn_tx         : Bit
+    outgoing output_enable : Bit
+
+    incoming dp_rx : Bit
+    incoming dn_rx : Bit
+}
+
+//> The packetizer's payload byte fetch (client: tx::TxPacket).  `addr` is
+//> the byte index within the packet in flight.  It changes 7 raw bits
+//> (at least 28 clocks) before the byte is loaded, so the server may
+//> answer `data` through a few registered stages.
+pub socket FetchRequest {
+    outgoing addr : Word[7]
+    incoming data : Word[8]
+}
+
+//> The USB 2.0 §8.3.1 Table 8-1 PID nibbles, as received/transmitted
+//> (the low nibble of the on-wire PID byte, e.g. IN = 0x69 -> 0x9;
+//> the high nibble is the PID's complement check, never carried here).
+pub enum type Pid {
+    Data0 = 0b0011w4
+    Data1 = 0b1011w4
+    Ack   = 0b0010w4
+    Nak   = 0b1010w4
+    Stall = 0b1110w4
+    In    = 0b1001w4
+    Out   = 0b0001w4
+    Setup = 0b1101w4
+    Sof   = 0b0101w4
+    Ping  = 0b0100w4
+}
+
+//> `TokenRec` bundles the result of decoding one token packet (SOF or
+//> SETUP/IN/OUT-style token), letting a single Valid-strobed record carry
+//> either a frame number or a device/endpoint target plus its CRC verdict.
+pub struct type TokenRec {
+    pid    : Pid
+    crc_ok : Bit
+    addr   : Word[7]
+    endp   : Word[4]
+    frame  : Word[11]
+}
+
+//> `DataRec` summarizes a received data packet so downstream consumers can
+//> validate and size transfers without re-parsing the PID, trusting the
+//> hardware CRC check already recorded in `crc_ok`.
+pub struct type DataRec {
+    pid    : Pid
+    len    : Word[7]
+    crc_ok : Bit
+}
+
+//> `HsRec` is deliberately minimal because a handshake packet (ACK/NAK/
+//> STALL/NYET) carries no payload beyond its PID, keeping the flow-control
+//> channel a lightweight, always-valid single-word signal.
+pub struct type HsRec {
+    pid : Pid
+}
+
+//> `RxPacketInfo` is the ONE decoded-packet lane of the receive path: a
+//> packet is a token, a data packet, or a handshake -- exactly one PID
+//> family, so the three record variants never collide.  Lifetime: the
+//> lane is @Valid from the packet's EOP and cleared at the next SOP (a
+//> one-packet-lifetime level; no strobes anywhere).
+pub union type RxPacketInfo {
+    Token(t : TokenRec)
+    Data(d : DataRec)
+    Handshake(h : HsRec)
+}
+
+//> One tx response: the PID to send and its payload byte count (0 for
+//> handshakes and zero-length packets, at most 64; USB 2.0
+//> §5.7.3/§5.8.3: FS interrupt/bulk max data payload 64 bytes).
+pub struct type TxRec {
+    pid : Pid
+    len : Word[7]
+}
+
+//> Who owns the shared packetizer: which responder (EP0 reply, serial
+//> endpoint reply, EP2 NAK) the current or last transmission belongs to.
+pub enum type TxOwner {
+    None   = 0w2
+    Ep0    = 1w2
+    Serial = 2w2
+    Ep2Nak = 3w2
+}

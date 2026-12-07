@@ -1,10 +1,10 @@
-import usb
+import usb_types
 
 //> The USB endpoint protocol mods: Ep0 (the EP0 control endpoint:
 //> SETUP -> parse/setup/arm -> data stage -> status handshake, plus
 //> the CDC requests) and Serial (the EP1 bulk endpoint: data toggles
 //> + ACK/NAK/arm decisions).  Both claim their own tokens off the
-//> broadcast usb::RxPacketInfo lane and answer with 1-clock tx
+//> broadcast usb_types::RxPacketInfo lane and answer with 1-clock tx
 //> response requests for tx::UsbArbiter.  The EP2 notification
 //> endpoint has no protocol mod of its own: it always NAKs; its token
 //> claims are in usb::UsbDataArbiter and its NAK response in
@@ -73,10 +73,10 @@ pub mod Ep0 {
     //> Bus reset strobe (via the core, from phy::RxPhy): flushes any
     //> transfer in progress.
     incoming bus_reset : Bit
-    //> The broadcast decoded-packet lane (usb::RxPacketInfo): EP0 claims
+    //> The broadcast decoded-packet lane (usb_types::RxPacketInfo): EP0 claims
     //> its own tokens here (it IS endpoint 0 and owns the device address),
     //> and reads its data record from the lane's @Data variant.
-    incoming pkt : Valid[usb::RxPacketInfo]
+    incoming pkt : Valid[usb_types::RxPacketInfo]
     //> Central grant: the DATA-accept arbitration (usb::UsbDataArbiter)
     //> gave this data packet to EP0 (1-clock pulse).
     incoming dt_valid : Bit
@@ -93,7 +93,7 @@ pub mod Ep0 {
     //> rx::RxPacketCore beside the lane registers (the address/CRC
     //> match gets its own cycle -- see DECISIONS.md#d01).
     incoming tok_match_r : Bit
-    incoming tok_pid_r : usb::Pid
+    incoming tok_pid_r : usb_types::Pid
     incoming tok_endp_r : Word[4]
     incoming tok_edge_r : Bit
 
@@ -132,7 +132,7 @@ pub mod Ep0 {
     // ---- the data record off the lane ------------------------------------
     //> The @Data variant decoded (defaults read nowhere: every consumer
     //> is gated by dt_valid, the arbiter's accept grant).
-    wire dat : usb::DataRec {
+    wire dat : usb_types::DataRec {
         it := match pkt {
             with @Valid(@Data(d)) => d
             else => ${pid=#Data0, len=0w7, crc_ok=false}
@@ -207,7 +207,7 @@ pub mod Ep0 {
         }
     }
     //> Response PID: ACK, DATA0, DATA1 or STALL.
-    outgoing reg resp_pid : usb::Pid {
+    outgoing reg resp_pid : usb_types::Pid {
         initial it <= #Data0
         it <= if {
             when (st == #RcvReq) && decode.req_acc_r => #Ack
@@ -358,15 +358,15 @@ mod Ep0ReqDecode {
     incoming dt_valid : Bit
     //> The accepted data record (decoded from the broadcast lane by
     //> endpoint::Ep0).
-    incoming dat : usb::DataRec
+    incoming dat : usb_types::DataRec
     //> Payload head window, packet bytes 0..7 (rx::RxPacketCore's flopped
     //> head shadow -- only the 8-byte SETUP request header is read).
     incoming dt_head : Word[64]
 
-    wire dt        : usb::DataRec {
+    wire dt        : usb_types::DataRec {
         it := dat
     }
-    wire dt_pid    : usb::Pid {
+    wire dt_pid    : usb_types::Pid {
         it := dt->pid
     }
     wire dt_len    : Word[7] {
@@ -816,10 +816,10 @@ pub mod Serial {
     incoming bus_reset : Bit
     //> Pulse: SET_CONFIGURATION completed (reset the bulk toggles).
     incoming set_cfg : Bit
-    //> The broadcast decoded-packet lane (usb::RxPacketInfo): EP1 claims
+    //> The broadcast decoded-packet lane (usb_types::RxPacketInfo): EP1 claims
     //> its own tokens here (endpoint number 1) and reads its data record
     //> from the lane's @Data variant.
-    incoming pkt : Valid[usb::RxPacketInfo]
+    incoming pkt : Valid[usb_types::RxPacketInfo]
     //> Central grant: the DATA-accept arbitration (usb::UsbDataArbiter)
     //> gave this data packet to EP1 (1-clock pulse).
     incoming dt_valid : Bit
@@ -846,7 +846,7 @@ pub mod Serial {
 
     //> The token decode's registered facts (see endpoint::Ep0).
     incoming tok_match_r : Bit
-    incoming tok_pid_r : usb::Pid
+    incoming tok_pid_r : usb_types::Pid
     incoming tok_endp_r : Word[4]
     incoming tok_edge_r : Bit
 
@@ -881,7 +881,7 @@ pub mod Serial {
     // ---- the data record off the lane ------------------------------------
     //> The @Data variant decoded (defaults read nowhere: every consumer
     //> is gated by dt_valid, the arbiter's accept grant).
-    wire dat : usb::DataRec {
+    wire dat : usb_types::DataRec {
         it := match pkt {
             with @Valid(@Data(d)) => d
             else => ${pid=#Data0, len=0w7, crc_ok=false}
@@ -939,7 +939,7 @@ pub mod Serial {
         }
     }
     //> Response PID: DATA0 / DATA1 / ACK / NAK.
-    outgoing reg resp_pid : usb::Pid {
+    outgoing reg resp_pid : usb_types::Pid {
         initial it <= #Data0
         it <= if {
             when outdata.dt_acc => #Ack
@@ -1032,21 +1032,21 @@ mod SerialOutData {
     incoming dt_valid : Bit
     //> The accepted data record (decoded from the broadcast lane by
     //> endpoint::Serial).
-    incoming dat : usb::DataRec
+    incoming dat : usb_types::DataRec
     //> 1: the whole OUT packet fits the rx FIFO (core-side add+compare).
     incoming rx_room : Bit
 
-    wire dt        : usb::DataRec {
+    wire dt        : usb_types::DataRec {
         it := dat
     }
-    wire dt_pid    : usb::Pid {
+    wire dt_pid    : usb_types::Pid {
         it := dt->pid
     }
     wire dt_crc_ok : Bit {
         it := dt->crc_ok
     }
     //> The data pid the armed OUT expects (toggle-dependent).
-    wire exp_pid : usb::Pid {
+    wire exp_pid : usb_types::Pid {
         it := mux(tog_rx, #Data1, #Data0)
     }
     //> RX data toggle: 0 => the next host data pid is DATA0.

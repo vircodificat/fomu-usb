@@ -2,7 +2,7 @@
 //! §7.1.8 NRZI, §7.1.9 bit stuffing, §7.1.10 SYNC, §7.1.13.2.1 EOP,
 //! §7.1.18.1 inter-packet delay, §8.1-8.4 packet framing / PID / CRC16.
 
-import usb
+import usb_types
 import nrzi
 import bitstuffing
 
@@ -16,7 +16,7 @@ pub mod Phy {
     server socket tx of TxBitStream
     client socket rx of RxBitStream
 
-    client socket pads of usb::UsbTxRx {
+    client socket pads of usb_types::UsbTxRx {
         it.dp_tx         := txphy.dp
         it.dn_tx         := txphy.dn
         it.output_enable := txphy.output_enable
