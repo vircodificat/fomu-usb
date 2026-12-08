@@ -7,10 +7,10 @@ import usb_types
 
 //> Which endpoint owns the packetizer (the transmission in flight).
 enum type TxOwner {
-    None = 0w2
-    Ep0  = 1w2
-    Ep1  = 2w2
-    Ep2  = 3w2
+    None
+    Ep0
+    Ep1
+    Ep2
 }
 
 //> `TokenClaim` matches the registered token facts against one

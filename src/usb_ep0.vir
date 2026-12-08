@@ -30,16 +30,16 @@ struct type SetupPacket {
 //> usb_descriptors::DescriptorServer from the select / offset EP0 arms
 //> on its `desc` socket.
 enum type Ep0State {
-    Idle    = 0w4
-    RcvReq  = 1w4
-    Send    = 2w4
-    WaitAck = 3w4
-    StatusI = 5w4
-    StatusO = 6w4
-    Stall   = 7w4
-    Parse   = 8w4
-    Setup   = 9w4
-    Arm     = 10w4
+    Idle
+    RcvReq
+    Send
+    WaitAck
+    StatusI
+    StatusO
+    Stall
+    Parse
+    Setup
+    Arm
 }
 
 //> EP0: the control endpoint.  Runs one control transfer at a time:

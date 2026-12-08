@@ -8,9 +8,9 @@ import usb_phy
 import usb_types
 
 enum type RxPktState {
-    Idle = 0b00w2
-    Sync = 0b01w2
-    Body = 0b10w2
+    Idle
+    Sync
+    Body
 }
 
 //> `RxPacketCore` is the synchronous FSM that owns the usb_phy::RxBitStream
