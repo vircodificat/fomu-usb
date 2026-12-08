@@ -5,7 +5,7 @@
 # bitstream (src/top.vir carries the platform export) but flashing/
 # hardware bring-up is the operator's call — nothing here runs it.
 
-VIR      := $(HOME)/.local/virdant/bin/vir
+VIR      := $(HOME)/.virdant/bin/vir
 VERILATOR := verilator
 YOSYS    := yosys
 NEXTPNR  := nextpnr-ice40

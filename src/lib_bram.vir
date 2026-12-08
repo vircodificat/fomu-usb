@@ -8,16 +8,15 @@ import ice40
 //> clock.  The read is registered: `rd` shows the byte at `ra` one
 //> clock after `ra` is presented.  A read of the address being written
 //> returns the old byte.  Callers with fewer address bits zero-extend.
-@unsafe_clocks
 pub mod Bram256x8 {
     incoming clock : Clock
-    incoming we : Bit on clock
-    incoming wa : Word[8] on clock
-    incoming wd : Word[8] on clock
-    incoming ra : Word[8] on clock
+    incoming we : Bit
+    incoming wa : Word[8]
+    incoming wd : Word[8]
+    incoming ra : Word[8]
     //> The primitive has a read and a write clock, so its RDATA has no
     //> inferable domain; both clocks are `clock` here.
-    outgoing rd : Word[8] on clock
+    outgoing rd : Word[8]
 
     mod ram of ice40::SbRam40_4k {
         it.RCLK  := clock
