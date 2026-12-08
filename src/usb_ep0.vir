@@ -166,13 +166,13 @@ pub mod Ep0 {
     }
     //> Response payload byte count (0 for ACK / STALL / ZLP).
     reg resp_len : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when (st == #RcvReq) && decode.req_acc_r => 0w7
-            when (st == #Send) && port.tk_in => mux(send.remain > 64w7, 64w7, send.remain)
-            when (st == #StatusI) && port.tk_in => 0w7
-            when (st == #StatusO) && decode.sto_acc_r => 0w7
-            when (st == #Stall) && (port.dt_take || port.tk_in) => 0w7
+            when (st == #RcvReq) && decode.req_acc_r => 0
+            when (st == #Send) && port.tk_in => mux(send.remain > 64, 64, send.remain)
+            when (st == #StatusI) && port.tk_in => 0
+            when (st == #StatusO) && decode.sto_acc_r => 0
+            when (st == #Stall) && (port.dt_take || port.tk_in) => 0
             else => it
         }
     }
@@ -189,11 +189,11 @@ pub mod Ep0 {
     }
     //> Descriptor byte offset the response starts at.
     reg resp_base : Word[10] {
-        initial it <= 0w10
+        initial it <= 0
         it <= if {
-            when (st == #RcvReq) && decode.req_acc_r => 0w10
+            when (st == #RcvReq) && decode.req_acc_r => 0
             when (st == #Send) && port.tk_in => send.base
-            when (st == #StatusI) && port.tk_in => 0w10
+            when (st == #StatusI) && port.tk_in => 0
             else => it
         }
     }
@@ -203,9 +203,9 @@ pub mod Ep0 {
     //> Device address / configuration, applied at the OWNING
     //> transfer's status completion (pend_addr / pend_cfg tags).
     outgoing reg dev_addr : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
+            when flush => 0
             when (st == #WaitAck) && port.hs_ack && send.send_zlp_r && decode.pend_addr
             => decode.addr_pending
             when (st == #StatusO) && decode.sto_acc_r && decode.pend_addr => decode.addr_pending
@@ -261,12 +261,12 @@ pub mod Ep0 {
             when it == #Setup  => #Arm
             when it == #Arm if {
                 // no-data control write: straight to the status IN
-                when decode.p_action == 1w3 => #StatusI
+                when decode.p_action == 1 => #StatusI
                 // GET_STATUS: wLength 0 is a read whose status stage
                 // is OUT; else a (<= 2 byte) data stage
-                when decode.p_action == 2w3 => mux(decode.p_wlen0, #StatusO, #Send)
+                when decode.p_action == 2 => mux(decode.p_wlen0, #StatusO, #Send)
                 // GET_DESCRIPTOR: ditto, direction-dependent
-                when decode.p_action == 3w3 => mux(decode.p_wlen0,
+                when decode.p_action == 3 => mux(decode.p_wlen0,
                 mux(decode.p_desc_in, #StatusO, #StatusI), #Send)
                 else => #Stall
             }
@@ -364,7 +364,7 @@ mod Ep0ReqDecode {
         it <= if {
             when flush => false
             else => (st == #RcvReq) && dt_valid
-            && (dt_pid == #Data0) && dt_crc_ok && (dt_len == 8w7)
+            && (dt_pid == #Data0) && dt_crc_ok && (dt_len == 8)
         }
     }
     //> Status-stage ZLP accepted (lenient on the data pid: hosts
@@ -374,18 +374,18 @@ mod Ep0ReqDecode {
         it <= if {
             when flush => false
             else => (st == #StatusO) && dt_valid
-            && (dt_len == 0w7) && dt_crc_ok
+            && (dt_len == 0) && dt_crc_ok
         }
     }
 
     // ---- the SETUP request, latched at the registered accept ----------
     reg setup : SetupPacket {
         initial it <= ${
-            bm_request_type=0w8,
-            b_request=0w8,
-            w_value=0w16,
-            w_index=0w16,
-            w_length=0w16,
+            bm_request_type=0,
+            b_request=0,
+            w_value=0,
+            w_index=0,
+            w_length=0,
         }
         it <= if {
             when (st == #RcvReq) && req_acc_r => ${
@@ -415,7 +415,7 @@ mod Ep0ReqDecode {
     }
     //> Raw wLength as parsed.
     outgoing reg p_wlen : Word[16] {
-        initial it <= 0w16
+        initial it <= 0
         it <= if {
             when st == #Parse => w_length
             else => it
@@ -425,8 +425,8 @@ mod Ep0ReqDecode {
     reg p_is_get_status : Bit {
         initial it <= false
         it <= if {
-            when st == #Parse => (setup->b_request == 0w8)
-            && (setup->bm_request_type == 0x80w8)
+            when st == #Parse => (setup->b_request == 0)
+            && (setup->bm_request_type == 0x80)
             else => it
         }
     }
@@ -434,7 +434,7 @@ mod Ep0ReqDecode {
     reg p_is_set_addr : Bit {
         initial it <= false
         it <= if {
-            when st == #Parse => setup->b_request == 0x05w8
+            when st == #Parse => setup->b_request == 0x05
             else => it
         }
     }
@@ -442,8 +442,8 @@ mod Ep0ReqDecode {
     reg p_is_set_cfg : Bit {
         initial it <= false
         it <= if {
-            when st == #Parse => (setup->b_request == 0x09w8)
-            && ((setup->w_value[8..0] == 0x01w8) || (setup->w_value[8..0] == 0w8))
+            when st == #Parse => (setup->b_request == 0x09)
+            && ((setup->w_value[8..0] == 0x01) || (setup->w_value[8..0] == 0))
             else => it
         }
     }
@@ -451,8 +451,8 @@ mod Ep0ReqDecode {
     reg p_is_cls : Bit {
         initial it <= false
         it <= if {
-            when st == #Parse => (setup->b_request == 0x22w8)
-            && (setup->bm_request_type == 0x21w8)
+            when st == #Parse => (setup->b_request == 0x22)
+            && (setup->bm_request_type == 0x21)
             else => it
         }
     }
@@ -460,12 +460,12 @@ mod Ep0ReqDecode {
     reg p_valid : Bit {
         initial it <= false
         it <= if {
-            when st == #Parse => ((setup->b_request == 0x06w8) && (found_sel != #None))
-            || ((setup->b_request == 0w8) && (setup->bm_request_type == 0x80w8))
-            || (setup->b_request == 0x05w8)
-            || ((setup->b_request == 0x09w8)
-            && ((setup->w_value[8..0] == 0x01w8) || (setup->w_value[8..0] == 0w8)))
-            || ((setup->b_request == 0x22w8) && (setup->bm_request_type == 0x21w8))
+            when st == #Parse => ((setup->b_request == 0x06) && (found_sel != #None))
+            || ((setup->b_request == 0) && (setup->bm_request_type == 0x80))
+            || (setup->b_request == 0x05)
+            || ((setup->b_request == 0x09)
+            && ((setup->w_value[8..0] == 0x01) || (setup->w_value[8..0] == 0)))
+            || ((setup->b_request == 0x22) && (setup->bm_request_type == 0x21))
             else => it
         }
     }
@@ -477,9 +477,9 @@ mod Ep0ReqDecode {
     //>
     //> SET_ADDRESS value, applied at this transfer's status completion.
     outgoing reg addr_pending : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
+            when flush => 0
             when st == #Parse => setup->w_value[7..0]
             else => it
         }
@@ -489,7 +489,7 @@ mod Ep0ReqDecode {
         initial it <= false
         it <= if {
             when flush => false
-            when st == #Parse => setup->w_value[8..0] == 0x01w8
+            when st == #Parse => setup->w_value[8..0] == 0x01
             else => it
         }
     }
@@ -498,7 +498,7 @@ mod Ep0ReqDecode {
         initial it <= false
         it <= if {
             when flush => false
-            when st == #Parse => setup->b_request == 0x05w8
+            when st == #Parse => setup->b_request == 0x05
             else => it
         }
     }
@@ -507,8 +507,8 @@ mod Ep0ReqDecode {
         initial it <= false
         it <= if {
             when flush => false
-            when st == #Parse => (setup->b_request == 0x09w8)
-            && ((setup->w_value[8..0] == 0x01w8) || (setup->w_value[8..0] == 0w8))
+            when st == #Parse => (setup->b_request == 0x09)
+            && ((setup->w_value[8..0] == 0x01) || (setup->w_value[8..0] == 0))
             else => it
         }
     }
@@ -520,14 +520,14 @@ mod Ep0ReqDecode {
     //> routing tree runs, landing on ONE register -- not on datapath
     //> clock enables.
     outgoing reg p_action : Word[3] {
-        initial it <= 0w3
+        initial it <= 0
         it <= if {
-            when flush => 0w3
+            when flush => 0
             when st == #Setup if {
-                when !p_valid => 0w3
-                when p_is_set_addr || p_is_set_cfg || p_is_cls => 1w3
-                when p_is_get_status => 2w3
-                else => 3w3
+                when !p_valid => 0
+                when p_is_set_addr || p_is_set_cfg || p_is_cls => 1
+                when p_is_get_status => 2
+                else => 3
             }
             else => it
         }
@@ -537,7 +537,7 @@ mod Ep0ReqDecode {
         initial it <= false
         it <= if {
             when flush => false
-            when st == #Setup => w_length == 0w16
+            when st == #Setup => w_length == 0
             else => it
         }
     }
@@ -557,7 +557,7 @@ mod Ep0ReqDecode {
     //> asserts it), so the compare only needs the low bits: wLength
     //> >= 128 means the descriptor length wins outright.
     outgoing reg p_dremain_r : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
             when st == #Setup if {
                 when any(p_wlen[15..7]) => dlen
@@ -608,7 +608,7 @@ mod Ep0SendEngine {
             when tk_setup => false
             // data stage armed (GET_STATUS / GET_DESCRIPTOR): the
             // first device data packet is DATA1
-            when (st == #Arm) && ((p_action == 2w3) || (p_action == 3w3)) => true
+            when (st == #Arm) && ((p_action == 2) || (p_action == 3)) => true
             // data packet accepted: advance the toggle
             when (st == #WaitAck) && hs_ack && !send_zlp_r => !it
             else => it
@@ -617,14 +617,14 @@ mod Ep0SendEngine {
 
     //> Data stage bytes left to send.
     outgoing reg remain : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
+            when flush => 0
             // GET_STATUS: at most 2 bytes
-            when (st == #Arm) && (p_action == 2w3) && !p_wlen0
-            => mux(p_wlen[7..0] > 2w7, 2w7, p_wlen[7..0])
+            when (st == #Arm) && (p_action == 2) && !p_wlen0
+            => mux(p_wlen[7..0] > 2, 2, p_wlen[7..0])
             // GET_DESCRIPTOR: the precomputed min(wLength, dlen)
-            when (st == #Arm) && (p_action == 3w3) && !p_wlen0
+            when (st == #Arm) && (p_action == 3) && !p_wlen0
             => p_dremain_r
             // data packet accepted: consume its bytes
             when (st == #WaitAck) && hs_ack && !send_zlp_r => it - send_len
@@ -634,11 +634,11 @@ mod Ep0SendEngine {
 
     //> Bytes in the in-flight packet.
     outgoing reg send_len : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
-            when (st == #Send) && tk_in => mux(remain > 64w7, 64w7, remain)
-            when (st == #StatusI) && tk_in => 0w7
+            when flush => 0
+            when (st == #Send) && tk_in => mux(remain > 64, 64, remain)
+            when (st == #StatusI) && tk_in => 0
             else => it
         }
     }
@@ -646,15 +646,15 @@ mod Ep0SendEngine {
     //> Current send offset into the descriptor (base + fetch.addr is
     //> the ROM byte usb_tx::TxPacket pulls).
     outgoing reg base : Word[10] {
-        initial it <= 0w10
+        initial it <= 0
         it <= if {
-            when flush => 0w10
-            when tk_setup => 0w10
-            when (st == #Arm) && ((p_action == 2w3) || (p_action == 3w3))
-            && !p_wlen0 => 0w10
+            when flush => 0
+            when tk_setup => 0
+            when (st == #Arm) && ((p_action == 2) || (p_action == 3))
+            && !p_wlen0 => 0
             // data packet accepted: advance by the accepted length
             when (st == #WaitAck) && hs_ack && !send_zlp_r
-            => it + word(0w3, send_len)
+            => it + zext(send_len)
             else => it
         }
     }
@@ -664,8 +664,8 @@ mod Ep0SendEngine {
         initial it <= #Device
         it <= if {
             when flush => #Device
-            when (st == #Arm) && (p_action == 2w3) => #Status
-            when (st == #Arm) && (p_action == 3w3) => p_sel
+            when (st == #Arm) && (p_action == 2) => #Status
+            when (st == #Arm) && (p_action == 3) => p_sel
             else => it
         }
     }
@@ -678,7 +678,7 @@ mod Ep0SendEngine {
         initial it <= false
         it <= if {
             when flush => false
-            when (st == #Send) && tk_in => remain == 0w7
+            when (st == #Send) && tk_in => remain == 0
             when (st == #StatusI) && tk_in => true
             else => it
         }
@@ -687,7 +687,7 @@ mod Ep0SendEngine {
         initial it <= false
         it <= if {
             when flush => false
-            when (st == #Send) && tk_in => remain < 65w7
+            when (st == #Send) && tk_in => remain < 65
             when (st == #StatusI) && tk_in => false
             else => it
         }

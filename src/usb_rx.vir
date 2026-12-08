@@ -73,7 +73,7 @@ pub mod RxPacketCore {
         it := word(bit_i, pid_r[8..1])
     }
     wire dt_wr : Bit {
-        it := bit_valid && !pkt_err && (st == #Body) && sec && (n3 == 7w3)
+        it := bit_valid && !pkt_err && (st == #Body) && sec && (n3 == 7)
     }
 
     reg ram_write_r : Bit {
@@ -84,14 +84,14 @@ pub mod RxPacketCore {
         }
     }
     reg ram_write_addr_r : Word[6] {
-        initial it <= 0w6
+        initial it <= 0
         it <= bc[6..0]
     }
     reg head_shift_r : Bit {
         initial it <= false
         it <= if {
             when flush => false
-            else => dt_wr && (bc < 8w7)
+            else => dt_wr && (bc < 8)
         }
     }
 
@@ -99,7 +99,7 @@ pub mod RxPacketCore {
         it.clock   := clock
         it.reset   := sop || flush
         it.advance := bit_valid && (st == #Body) && !sec
-        && (nb >= 8w5) && (nb < 24w5)
+        && (nb >= 8) && (nb < 24)
         it.din     := bit_i
     }
     mod crc16 of usb_crc::Crc16 {
@@ -113,14 +113,14 @@ pub mod RxPacketCore {
         initial it <= false
         it <= if {
             when flush => false
-            else => crc5.crc == 12w5
+            else => crc5.crc == 0x0C
         }
     }
     reg crc16_res_r : Bit {
         initial it <= false
         it <= if {
             when flush => false
-            else => crc16.crc == 0x800dw16
+            else => crc16.crc == 0x800D
         }
     }
 
@@ -130,22 +130,22 @@ pub mod RxPacketCore {
             when flush => #Idle
             when sop             => #Sync
             when eop             => #Idle
-            when bit_valid && !pkt_err => mux(it == #Sync && nb == 7w5, #Body, it)
+            when bit_valid && !pkt_err => mux(it == #Sync && nb == 7, #Body, it)
             else => it
         }
     }
 
     reg nb : Word[5] {
-        initial it <= 0w5
+        initial it <= 0
         it <= if {
-            when flush => 0w5
-            when sop             => 0w5
+            when flush => 0
+            when sop             => 0
             when bit_valid && !pkt_err match st {
-                with #Sync => mux(it == 7w5, 0w5, it + 1w5)
+                with #Sync => mux(it == 7, 0, it + 1)
                 with #Body if {
                     when sec     => it
-                    when it == 7w5 => mux(pid_new_is_data, 24w5, 8w5)
-                    else           => it + 1w5
+                    when it == 7 => mux(pid_new_is_data, 24, 8)
+                    else           => it + 1
                 }
                 else => it
             }
@@ -154,15 +154,15 @@ pub mod RxPacketCore {
     }
 
     reg n3 : Word[3] {
-        initial it <= 0w3
+        initial it <= 0
         it <= if {
-            when flush => 0w3
-            when sop             => 0w3
+            when flush => 0
+            when sop             => 0
             when bit_valid && !pkt_err match st {
-                with #Sync => mux(nb == 7w5, 0w3, it)
+                with #Sync => mux(nb == 7, 0, it)
                 with #Body => mux(sec,
-                it + 1w3,
-                mux(nb == 7w5 && pid_new_is_data, 0w3, it))
+                it + 1,
+                mux(nb == 7 && pid_new_is_data, 0, it))
                 else => it
             }
             else => it
@@ -170,33 +170,33 @@ pub mod RxPacketCore {
     }
 
     reg pid_r : Word[8] {
-        initial it <= 0w8
+        initial it <= 0
         it <= if {
-            when flush => 0w8
-            when sop             => 0w8
+            when flush => 0
+            when sop             => 0
             when bit_valid && !pkt_err
-            && (st == #Body) && !sec && (nb < 8w5) => pid_new
+            && (st == #Body) && !sec && (nb < 8) => pid_new
             else => it
         }
     }
 
     reg tk_sh : Word[11] {
-        initial it <= 0w11
+        initial it <= 0
         it <= if {
-            when flush => 0w11
-            when sop             => 0w11
+            when flush => 0
+            when sop             => 0
             when bit_valid && !pkt_err
             && (st == #Body) && !sec
-            && (nb >= 8w5) && (nb < 19w5) => word(bit_i, it[11..1])
+            && (nb >= 8) && (nb < 19) => word(bit_i, it[11..1])
             else => it
         }
     }
 
     reg bshift : Word[8] {
-        initial it <= 0w8
+        initial it <= 0
         it <= if {
-            when flush => 0w8
-            when sop             => 0w8
+            when flush => 0
+            when sop             => 0
             when bit_valid && !pkt_err
             && (st == #Body) && sec => word(bit_i, it[8..1])
             else => it
@@ -204,12 +204,12 @@ pub mod RxPacketCore {
     }
 
     reg bc : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
-            when sop             => 0w7
+            when flush => 0
+            when sop             => 0
             when bit_valid && !pkt_err
-            && (st == #Body) && sec && (n3 == 7w3) => it + 1w7
+            && (st == #Body) && sec && (n3 == 7) => it + 1
             else => it
         }
     }
@@ -220,7 +220,7 @@ pub mod RxPacketCore {
             when flush => false
             when sop             => false
             when bit_valid && !pkt_err
-            && (st == #Body) && !it && (nb == 7w5)
+            && (st == #Body) && !it && (nb == 7)
             => mux(pid_new_is_data, true, it)
             else => it
         }
@@ -247,33 +247,33 @@ pub mod RxPacketCore {
 
     // ---- classification: what invalidates a packet, what is captured -----
     wire pid_new_is_data : Bit {
-        it := pid_new[2..0] == 3w2
+        it := pid_new[2..0] == 3
     }
     wire pid_new_complement_ok : Bit {
-        it := (pid_new[4..0] ^ pid_new[8..4]) == 15w4
+        it := (pid_new[4..0] ^ pid_new[8..4]) == 15
     }
     wire pid_is_token : Bit {
-        it := pid_r[2..0] == 1w2
+        it := pid_r[2..0] == 1
     }
     wire pid_is_sof : Bit {
-        it := pid_r[4..0] == 5w4
+        it := pid_r[4..0] == 5
     }
     wire pid_is_handshake_or_special : Bit {
-        it := (pid_r[2..0] == 2w2) || (pid_r[2..0] == 0w2)
+        it := (pid_r[2..0] == 2) || (pid_r[2..0] == 0)
     }
 
     reg bc_is_66_r : Bit {
         initial it <= false
         it <= if {
             when flush => false
-            else => (bc[7..3] == 4w4) && (bc[3..0] == 2w3)
+            else => (bc[7..3] == 4) && (bc[3..0] == 2)
         }
     }
     reg pid_bad_r : Bit {
         initial it <= false
         it <= if {
             when flush => false
-            else => bit_valid && (st == #Body) && !sec && (nb == 7w5)
+            else => bit_valid && (st == #Body) && !sec && (nb == 7)
             && !pid_new_complement_ok
         }
     }
@@ -282,7 +282,7 @@ pub mod RxPacketCore {
         it <= if {
             when flush => false
             else => bit_valid && (st == #Body) && sec
-            && (n3 == 7w3) && (bc == 66w7)
+            && (n3 == 7) && (bc == 66)
         }
     }
     reg bad : Bit {
@@ -301,7 +301,7 @@ pub mod RxPacketCore {
             when sop             => false
             when eop             => false
             when bit_valid => q_pid_r && !pkt_err
-            && pid_is_token && (nb == 23w5)
+            && pid_is_token && (nb == 23)
             else => it
         }
     }
@@ -312,7 +312,7 @@ pub mod RxPacketCore {
             when sop             => false
             when eop             => false
             when bit_valid => q_pid_r && !pkt_err
-            && pid_is_token && (nb == 23w5) && pid_is_sof
+            && pid_is_token && (nb == 23) && pid_is_sof
             else => it
         }
     }
@@ -324,7 +324,7 @@ pub mod RxPacketCore {
             when eop             => false
             when bit_valid => q_pid_r && !pkt_err
             && pid_is_handshake_or_special
-            && (nb == 7w5)
+            && (nb == 7)
             && pid_new_complement_ok
             else => it
         }
@@ -335,7 +335,7 @@ pub mod RxPacketCore {
             when flush => false
             when sop             => false
             when eop             => false
-            when bit_valid => q_dat_r && !pkt_err && (n3 == 7w3) && dat_bc_ok_r
+            when bit_valid => q_dat_r && !pkt_err && (n3 == 7) && dat_bc_ok_r
             else => it
         }
     }
@@ -344,7 +344,7 @@ pub mod RxPacketCore {
         it <= if {
             when flush => false
             when sop             => it
-            when bit_valid => (bc != 0w7) && !bc_is_66_r
+            when bit_valid => (bc != 0) && !bc_is_66_r
             else => it
         }
     }
@@ -366,7 +366,7 @@ pub mod RxPacketCore {
     wire tok_rec : usb_types::TokenRec {
         it := match pkt {
             with @Valid(@Token(t)) => t
-            else => ${pid=#Sof, crc_ok=false, addr=0w7, endp=0w4, frame=0w11}
+            else => ${pid=#Sof, crc_ok=false, addr=0, endp=0, frame=0}
         }
     }
     //> The lane's data record, decoded once for every consumer.  Not a
@@ -375,7 +375,7 @@ pub mod RxPacketCore {
     outgoing dat : usb_types::DataRec {
         it := match pkt {
             with @Valid(@Data(d)) => d
-            else => ${pid=#Data0, len=0w7, crc_ok=false}
+            else => ${pid=#Data0, len=0, crc_ok=false}
         }
     }
 
@@ -401,7 +401,7 @@ pub mod RxPacketCore {
             }))
             when eop && dat_cap => @Valid(@Data(${
                 pid=cast(pid_r[4..0]),
-                len=mux(bc >= 2w7, bc - 2w7, 0w7),
+                len=mux(bc >= 2, bc - 2, 0),
                 crc_ok=crc16_res_r,
             }))
             else => it
@@ -428,7 +428,7 @@ pub mod RxPacketCore {
         it <= tok_rec->pid
     }
     reg tok_endp_r : Word[4] {
-        initial it <= 0w4
+        initial it <= 0
         it <= tok_rec->endp
     }
     reg tok_valid_r : Bit {
@@ -448,9 +448,9 @@ pub mod RxPacketCore {
     //> Payload bytes 0..7, shifted in from the top as they arrive: only
     //> an 8-byte packet (a SETUP request) leaves byte 0 at [8..0].
     outgoing reg dt_head : Word[64] {
-        initial it <= 0w64
+        initial it <= 0
         it <= if {
-            when flush => 0w64
+            when flush => 0
             when head_shift_r => word(bshift, it[64..8])
             else => it
         }

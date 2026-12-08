@@ -51,7 +51,7 @@ pub mod TxPacket {
     wire tx_len : Word[7] {
         it := match tx_start {
             with @Valid(rec) => rec->len
-            with @Invalid()  => 0w7
+            with @Invalid()  => 0
         }
     }
     wire start_i : Bit {
@@ -77,18 +77,18 @@ pub mod TxPacket {
         it := bit_count[3..0]
     }
     wire pid_comp_index : Word[3] {
-        it := bit_in_byte - 4w3
+        it := bit_in_byte - 4
     }
     wire pid_bits : Word[4] {
         it := cast(pid_r)
     }
     wire preload_bit : Word[10] {
-        it := bit_count - 9w10
+        it := bit_count - 9
     }
     wire raw_bit_c : Bit {
         it := if {
-            when bit_count < 8w10 => bit_count == 7w10
-            when bit_count < 16w10 => mux(bit_in_byte < 4w3,
+            when bit_count < 8 => bit_count == 7
+            when bit_count < 16 => mux(bit_in_byte < 4,
             pid_bits[dyn bit_in_byte[2..0]],
             !pid_bits[dyn pid_comp_index[2..0]])
             when is_data && (bit_count < payload_end_r) =>
@@ -98,23 +98,23 @@ pub mod TxPacket {
         }
     }
     wire crc_wire : Word[16] {
-        it := crc16.crc ^ 65535w16
+        it := crc16.crc ^ 0xFFFF
     }
 
 
     reg payload_end_r : Word[10] {
-        initial it <= 0w10
+        initial it <= 0
         it <= if {
-            when reset => 0w10
-            when start_i => word(tx_len, 0w3) + 16w10
+            when reset => 0
+            when start_i => word(tx_len, 0w3) + 16
             else => it
         }
     }
     reg total_bits_r : Word[10] {
-        initial it <= 0w10
+        initial it <= 0
         it <= if {
-            when reset => 0w10
-            when start_i => word(tx_len, 0w3) + mux(tx_pid_data, 32w10, 16w10)
+            when reset => 0
+            when start_i => word(tx_len, 0w3) + mux(tx_pid_data, 32, 16)
             else => it
         }
     }
@@ -128,18 +128,18 @@ pub mod TxPacket {
     }
 
     reg bit_count : Word[10] {
-        initial it <= 0w10
+        initial it <= 0
         it <= if {
-            when reset => 0w10
-            when start_i => 0w10
-            when tx.consume => it + 1w10
+            when reset => 0
+            when start_i => 0
+            when tx.consume => it + 1
             else => it
         }
     }
 
 
     reg tx_byte_r : Word[8] {
-        initial it <= 0w8
+        initial it <= 0
         it <= if {
             when byte_load => fetch.data
             else => it
@@ -157,7 +157,7 @@ pub mod TxPacket {
         }
     }
     wire byte_load : Bit {
-        it := raw_bit_valid && (bit_count[3..0] == 0w3) && (bit_count >= 16w10)
+        it := raw_bit_valid && (bit_count[3..0] == 0) && (bit_count >= 16)
     }
     reg consume_r : Bit {
         initial it <= false
@@ -168,15 +168,15 @@ pub mod TxPacket {
     }
     reg payload_window_r : Bit {
         initial it <= false
-        it <= is_data && (bit_count >= 16w10) && (bit_count < payload_end_r)
+        it <= is_data && (bit_count >= 16) && (bit_count < payload_end_r)
     }
     wire crc_load : Bit {
         it := consume_r && (bit_count == payload_end_r)
     }
     reg crc_shift : Word[16] {
-        initial it <= 0w16
+        initial it <= 0
         it <= if {
-            when reset => 0w16
+            when reset => 0
             when crc_load => crc_wire
             when consume_r => word(it[15..0], false)
             else => it

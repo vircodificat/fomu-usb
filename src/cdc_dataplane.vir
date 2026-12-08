@@ -62,7 +62,7 @@ pub mod CdcDataPlane {
     wire tx_byte : Word[8] {
         it := match tx.data {
             with @Valid(b) => b
-            with @Invalid() => 0w8
+            with @Invalid() => 0
         }
     }
     reg txfifo_wr_d : Bit {
@@ -70,7 +70,7 @@ pub mod CdcDataPlane {
         it <= tx_push && !txfifo.full
     }
     reg tx_byte_d : Word[8] {
-        initial it <= 0w8
+        initial it <= 0
         it <= if {
             when tx_push => tx_byte
             else         => it
@@ -97,7 +97,7 @@ pub mod CdcDataPlane {
         initial it <= false
         it <= if {
             when flush => false
-            else => !rxfifo.empty && !(rxfifo.count == 1w7 && it) && rx.ready
+            else => !rxfifo.empty && !(rxfifo.count == 1 && it) && rx.ready
         }
     }
     reg rx_valid_r : Bit {
@@ -108,7 +108,7 @@ pub mod CdcDataPlane {
         }
     }
     reg rx_data : Word[8] {
-        initial it <= 0w8
+        initial it <= 0
         it <= if {
             when flush => it
             else => rxfifo.rd_data
@@ -133,7 +133,7 @@ pub mod CdcDataPlane {
         initial it <= false
         it <= if {
             when flush => false
-            when ser_accept => (dt_len != 0w7) && !rxfifo.full
+            when ser_accept => (dt_len != 0) && !rxfifo.full
             when it         => any(push_rem[7..1])
             else => it
         }
@@ -146,31 +146,28 @@ pub mod CdcDataPlane {
         }
     }
     outgoing reg push_i : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
-            when ser_accept => 0w7
-            when rx_push_run => it + 1w7
+            when flush => 0
+            when ser_accept => 0
+            when rx_push_run => it + 1
             else => it
         }
     }
     reg push_rem        : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
+            when flush => 0
             when ser_accept => dt_len
-            when rx_push_run => it - 1w7
+            when rx_push_run => it - 1
             else => it
         }
-    }
-    wire rx_sum : Word[8] {
-        it := word(0w1, rxfifo.count) + word(0w1, dt_len)
     }
     //> Registered for timing; one clock stale is conservative (the
     //> rx FIFO count can only fall while `dat` is held).
     outgoing reg rx_room_ok : Bit {
         initial it <= false
-        it <= rx_sum <= 64w8
+        it <= rxfifo.count +. dat->len <= 64
     }
 }
 
@@ -203,37 +200,37 @@ pub mod SnapshotLoader {
     wire tx_len : Word[7] {
         it := match load {
             with @Valid(n)  => n
-            with @Invalid() => 0w7
+            with @Invalid() => 0
         }
     }
     reg rd_addr : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= fetch.addr
     }
     outgoing reg load_run : Bit {
         initial it <= false
         it <= if {
             when flush => false
-            when arm_fresh => tx_len != 0w7
+            when arm_fresh => tx_len != 0
             when it        => any(rem[7..1])
             else => it
         }
     }
     reg li : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
-            when arm_fresh => 0w7
-            when load_run => it + 1w7
+            when flush => 0
+            when arm_fresh => 0
+            when load_run => it + 1
             else => it
         }
     }
     reg rem : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush => 0w7
+            when flush => 0
             when arm_fresh => tx_len
-            when load_run => it - 1w7
+            when load_run => it - 1
             else => it
         }
     }

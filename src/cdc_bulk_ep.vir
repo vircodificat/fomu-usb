@@ -129,14 +129,14 @@ pub mod CdcBulkEp {
     //> Response byte count: the pending packet's pkt_len on a
     //> retransmit, the tx FIFO count on a fresh arm, 0 for ACK/NAK.
     reg resp_len : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when outdata.dt_acc => 0w7
-            when outdata.dt_rej => 0w7
+            when outdata.dt_acc => 0
+            when outdata.dt_rej => 0
             when port.tk_in if {
                 when indata.ser_ack_wait   => indata.pkt_len
                 when tx_nonempty => indata.load_len
-                else => 0w7
+                else => 0
             }
             else => it
         }
@@ -323,9 +323,9 @@ mod CdcBulkIn {
     }
     //> The snapshotted packet's byte count.
     outgoing reg pkt_len : Word[7] {
-        initial it <= 0w7
+        initial it <= 0
         it <= if {
-            when flush || set_cfg => 0w7
+            when flush || set_cfg => 0
             when arm_new_i => load_len_i
             else => it
         }
@@ -356,7 +356,7 @@ pub mod NakEndpoint {
         it.dt_want  := false
         it.ack_wait := false
         it.resp     := if {
-            when nak_req => @Valid(${pid=#Nak, len=0w7})
+            when nak_req => @Valid(${pid=#Nak, len=0})
             else         => @Invalid()
         }
     }

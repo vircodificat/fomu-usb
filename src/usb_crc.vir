@@ -27,9 +27,9 @@ pub mod Crc5 {
     //> Next state = {crc[3:0], inv} with the x^2 tap XORed into bit 2.
     //> seeds to 0x1F.
     outgoing reg crc : Word[5] {
-        initial it <= 31w5
+        initial it <= 0x1F
         it <= if {
-            when reset => 31w5
+            when reset => 0x1F
             when advance => word(it[4..0], inv) ^ word(0w2, inv, 0w2)
             else     => it
         }
@@ -65,9 +65,9 @@ pub mod Crc16 {
     //> the x^15 tap XORed into bit 15 and the x^2 tap into bit 2;
     //> seeds to 0xFFFF.
     outgoing reg crc : Word[16] {
-        initial it <= 65535w16
+        initial it <= 0xFFFF
         it <= if {
-            when reset => 65535w16
+            when reset => 0xFFFF
             when adv => word(it[15..0], inv) ^ word(inv, 0w12, inv, 0w2)
             else     => it
         }
